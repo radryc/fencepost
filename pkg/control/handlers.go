@@ -776,6 +776,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, api.ErrBadRequest("invalid_request", "provide either inviteToken or authKey, not both"))
 		return
 	}
+	// Tags are an authorization boundary: they may only be assigned by an
+	// auth key (which carries operator-configured tags), never self-asserted
+	// by an invite enrollment.
+	if len(tags) > 0 && authKey == "" {
+		writeError(w, api.ErrForbidden("tag_ownership_required", "tags can only be assigned through an auth key"))
+		return
+	}
 	node := &api.Node{
 		ID:              nodeID,
 		Hostname:        strings.TrimSpace(req.Hostname),

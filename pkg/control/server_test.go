@@ -584,6 +584,7 @@ func TestAuthKeyEnrollmentAndValidation(t *testing.T) {
 	req.AuthKey = created.Key
 	req.TenantID = "team"
 	req.NetworkID = "default"
+	req.Tags = []string{"tag:self-asserted"}
 	respReg, err := c.Register(ctx, req)
 	if err != nil {
 		t.Fatalf("register with auth key: %v", err)
@@ -620,6 +621,18 @@ func TestAuthKeyEnrollmentAndValidation(t *testing.T) {
 	status, raw = h.postRaw("/v1/nodes/register", badReq)
 	if status != http.StatusBadRequest {
 		t.Fatalf("invalid endpoint status = %d %s", status, raw)
+	}
+
+	// Tags cannot be self-asserted by an invite enrollment.
+	tagged := regReq(newIdentity(t), "tagged", api.OSLinux, nil)
+	tagged.InviteToken = "any-invite-token"
+	tagged.Tags = []string{"tag:strata-cluster"}
+	status, raw = h.postRaw("/v1/nodes/register", tagged)
+	if status != http.StatusForbidden {
+		t.Fatalf("invite tag self-assertion status = %d %s", status, raw)
+	}
+	if e := decodeErr(t, status, raw); e.Code != "tag_ownership_required" {
+		t.Fatalf("invite tag self-assertion error = %+v", e)
 	}
 
 	// Unknown invite token.

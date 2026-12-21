@@ -1089,9 +1089,7 @@ func (s *SQLite) RegisterNode(ctx context.Context, req RegisterNodeRequest) (*Re
 	node.CreatedAt = now
 	node.UpdatedAt = now
 	if consumeKey {
-		if len(keyRec.meta.Tags) > 0 {
-			node.Tags = cloneStrings(keyRec.meta.Tags)
-		}
+		node.Tags = cloneStrings(keyRec.meta.Tags)
 		if keyRec.meta.Ephemeral {
 			node.Ephemeral = true
 		}

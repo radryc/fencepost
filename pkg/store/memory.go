@@ -459,9 +459,7 @@ func (m *Memory) RegisterNode(_ context.Context, req RegisterNodeRequest) (*Regi
 	node.CreatedAt = now
 	node.UpdatedAt = now
 	if consumeKey != nil {
-		if len(consumeKey.meta.Tags) > 0 {
-			node.Tags = cloneStrings(consumeKey.meta.Tags)
-		}
+		node.Tags = cloneStrings(consumeKey.meta.Tags)
 		if consumeKey.meta.Ephemeral {
 			node.Ephemeral = true
 		}
@@ -520,9 +518,8 @@ func applyNodeRefresh(dst, src *api.Node) {
 	if src.ClientVersion != "" {
 		dst.ClientVersion = src.ClientVersion
 	}
-	if src.Tags != nil {
-		dst.Tags = cloneStrings(src.Tags)
-	}
+	// Tags are intentionally preserved across re-registration; they can only
+	// be changed by re-enrolling with an appropriately tagged auth key.
 	if src.ClusterName != "" {
 		dst.ClusterName = src.ClusterName
 	}

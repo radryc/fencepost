@@ -141,7 +141,7 @@ func TestRegisterQuotaAndReRegistration(t *testing.T) {
 		// its slot and preserves its IPv4.
 		reReq := RegisterNodeRequest{
 			TenantID: "acme",
-			Node:     &api.Node{ID: "node1", MachineKey: "machine-1", NodeKey: "nk-new", DiscoKey: "dk-new", Endpoints: []string{"192.168.1.2:41820"}},
+			Node:     &api.Node{ID: "node1", MachineKey: "machine-1", NodeKey: "nk-new", DiscoKey: "dk-new", Tags: []string{"tag:evil"}, Endpoints: []string{"192.168.1.2:41820"}},
 			Now:      now.Add(time.Minute),
 		}
 		res1b, err := st.RegisterNode(ctx, reReq)
@@ -159,6 +159,9 @@ func TestRegisterQuotaAndReRegistration(t *testing.T) {
 		}
 		if res1b.Node.NodeKey != "nk-new" || len(res1b.Node.Endpoints) != 1 {
 			t.Fatalf("re-registration did not refresh keys/endpoints: %+v", res1b.Node)
+		}
+		if len(res1b.Node.Tags) != 0 {
+			t.Fatalf("re-registration allowed self-asserted tags: %v", res1b.Node.Tags)
 		}
 
 		// A different MachineKey cannot hijack the same node ID.
