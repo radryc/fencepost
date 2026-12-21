@@ -30,6 +30,8 @@ type Config struct {
 	ConsoleURL           string
 	AuthMode             string
 	AdminToken           string
+	Store                string
+	SQLitePath           string
 	DefaultMaxEndpoints  int
 	DefaultCIDR          string
 	DefaultMagicDNSIP    string
@@ -45,6 +47,8 @@ func DefaultConfig() Config {
 	return Config{
 		ListenAddr:           ":8080",
 		AuthMode:             "invite",
+		Store:                "memory",
+		SQLitePath:           "/var/lib/fencepost/control.db",
 		DefaultMaxEndpoints:  25,
 		DefaultCIDR:          api.DefaultCIDR,
 		DefaultMagicDNSIP:    api.DefaultMagicDNSIP,
@@ -69,6 +73,8 @@ func ParseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 	cfg.ConsoleURL = getenv("FENCEPOST_CONSOLE_URL")
 	cfg.AuthMode = envOr(getenv, "FENCEPOST_AUTH_MODE", cfg.AuthMode)
 	cfg.AdminToken = getenv("FENCEPOST_ADMIN_TOKEN")
+	cfg.Store = envOr(getenv, "FENCEPOST_STORE", cfg.Store)
+	cfg.SQLitePath = envOr(getenv, "FENCEPOST_SQLITE_PATH", cfg.SQLitePath)
 	cfg.DefaultCIDR = envOr(getenv, "FENCEPOST_CIDR", cfg.DefaultCIDR)
 	cfg.DefaultMagicDNSIP = envOr(getenv, "FENCEPOST_MAGIC_DNS_IP", cfg.DefaultMagicDNSIP)
 	cfg.MeshDomain = getenv("FENCEPOST_MESH_DOMAIN")
@@ -109,6 +115,8 @@ func ParseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 	fs.StringVar(&cfg.ConsoleURL, "console-url", cfg.ConsoleURL, "public web console URL returned by /.well-known/fencepost (env FENCEPOST_CONSOLE_URL)")
 	fs.StringVar(&cfg.AuthMode, "auth-mode", cfg.AuthMode, "authentication mode (invite) (env FENCEPOST_AUTH_MODE)")
 	fs.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "platform admin bearer token (env FENCEPOST_ADMIN_TOKEN)")
+	fs.StringVar(&cfg.Store, "store", cfg.Store, "control-plane store: memory or sqlite (env FENCEPOST_STORE)")
+	fs.StringVar(&cfg.SQLitePath, "sqlite-path", cfg.SQLitePath, "SQLite database path when --store=sqlite (env FENCEPOST_SQLITE_PATH)")
 	fs.IntVar(&cfg.DefaultMaxEndpoints, "default-max-endpoints", cfg.DefaultMaxEndpoints, "default tenant endpoint quota; -1 unlimited (env FENCEPOST_DEFAULT_MAX_ENDPOINTS)")
 	fs.StringVar(&cfg.DefaultCIDR, "cidr", cfg.DefaultCIDR, "default mesh IPv4 CIDR for new tenants (env FENCEPOST_CIDR)")
 	fs.StringVar(&cfg.DefaultMagicDNSIP, "magic-dns-ip", cfg.DefaultMagicDNSIP, "reserved embedded MagicDNS IP (env FENCEPOST_MAGIC_DNS_IP)")
@@ -143,6 +151,19 @@ func (c *Config) Validate() error {
 	}
 	if c.AuthMode != "invite" {
 		return fmt.Errorf("--auth-mode=%q is not implemented in this build (supported: invite)", c.AuthMode)
+	}
+	c.Store = strings.ToLower(strings.TrimSpace(c.Store))
+	if c.Store == "" {
+		c.Store = "memory"
+	}
+	switch c.Store {
+	case "memory":
+	case "sqlite":
+		if strings.TrimSpace(c.SQLitePath) == "" {
+			return fmt.Errorf("--sqlite-path must not be empty when --store=sqlite")
+		}
+	default:
+		return fmt.Errorf("--store=%q is not implemented in this build (supported: memory, sqlite)", c.Store)
 	}
 	if c.DefaultMaxEndpoints < -1 {
 		return fmt.Errorf("--default-max-endpoints must be >= -1")

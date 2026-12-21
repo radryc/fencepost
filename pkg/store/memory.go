@@ -910,6 +910,14 @@ func (m *Memory) UseNonce(_ context.Context, nodeID, nonce string, expires time.
 }
 
 func (m *Memory) uniqueHostnameLocked(tenantID, networkID, desired, selfID string) string {
+	nodes := make([]*api.Node, 0, len(m.nodes[tenantID]))
+	for _, n := range m.nodes[tenantID] {
+		nodes = append(nodes, n)
+	}
+	return uniqueHostnameIn(nodes, networkID, desired, selfID)
+}
+
+func uniqueHostnameIn(nodes []*api.Node, networkID, desired, selfID string) string {
 	base := sanitizeHostname(desired)
 	if base == "" {
 		base = "node-" + selfID
@@ -918,7 +926,7 @@ func (m *Memory) uniqueHostnameLocked(tenantID, networkID, desired, selfID strin
 		}
 	}
 	used := make(map[string]bool)
-	for _, n := range m.nodes[tenantID] {
+	for _, n := range nodes {
 		if n.ID == selfID || n.NetworkID != networkID {
 			continue
 		}

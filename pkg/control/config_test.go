@@ -18,7 +18,7 @@ func TestDefaultConfigValid(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("DefaultConfig should validate: %v", err)
 	}
-	if cfg.AuthMode != "invite" || cfg.HeartbeatInterval != 120*time.Second || cfg.DefaultMaxEndpoints != 25 {
+	if cfg.AuthMode != "invite" || cfg.HeartbeatInterval != 120*time.Second || cfg.DefaultMaxEndpoints != 25 || cfg.Store != "memory" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -30,10 +30,15 @@ func TestParseConfigEnvAndFlags(t *testing.T) {
 		"FENCEPOST_DEFAULT_MAX_ENDPOINTS": "7",
 		"FENCEPOST_STUN_SERVERS":          "stun.example.test:3478, stun2.example.test:3479",
 		"FENCEPOST_ADMIN_TOKEN":           "env-token",
+		"FENCEPOST_STORE":                 "sqlite",
+		"FENCEPOST_SQLITE_PATH":           "/tmp/env.db",
 	})
-	cfg, err := ParseConfig([]string{"--admin-token", "flag-token", "--listen", "127.0.0.1:9999"}, env, &errBuf)
+	cfg, err := ParseConfig([]string{"--admin-token", "flag-token", "--listen", "127.0.0.1:9999", "--sqlite-path", "/tmp/flag.db"}, env, &errBuf)
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
+	}
+	if cfg.Store != "sqlite" || cfg.SQLitePath != "/tmp/flag.db" {
+		t.Fatalf("store config = %q path %q, want sqlite and flag override", cfg.Store, cfg.SQLitePath)
 	}
 	if cfg.HeartbeatInterval != 90*time.Second {
 		t.Fatalf("heartbeat = %s, want 90s", cfg.HeartbeatInterval)
@@ -56,6 +61,15 @@ func TestParseConfigValidationAndHelp(t *testing.T) {
 	var errBuf bytes.Buffer
 	if _, err := ParseConfig([]string{"--auth-mode", "firebase"}, envMap(nil), &errBuf); err == nil || !strings.Contains(err.Error(), "not implemented") {
 		t.Fatalf("firebase auth-mode error = %v, want not implemented", err)
+	}
+	if _, err := ParseConfig([]string{"--store", "firestore"}, envMap(nil), &errBuf); err == nil || !strings.Contains(err.Error(), "not implemented") {
+		t.Fatalf("firestore store error = %v, want not implemented", err)
+	}
+	if _, err := ParseConfig([]string{"--store", "sqlite", "--sqlite-path", ""}, envMap(nil), &errBuf); err == nil {
+		t.Fatal("expected empty sqlite path to be rejected")
+	}
+	if cfg, err := ParseConfig([]string{"--store", "sqlite"}, envMap(nil), &errBuf); err != nil || cfg.SQLitePath == "" {
+		t.Fatalf("sqlite defaults rejected: cfg=%+v err=%v", cfg, err)
 	}
 	if _, err := ParseConfig([]string{"--cidr", "100.121.0.0/16"}, envMap(nil), &errBuf); err == nil {
 		t.Fatal("expected default magic DNS IP outside custom CIDR to be rejected")

@@ -33,7 +33,26 @@ func main() {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	st := store.NewMemory()
+	var (
+		st     store.Store
+		closer func() error
+	)
+	switch cfg.Store {
+	case "sqlite":
+		sq, err := store.OpenSQLite(cfg.SQLitePath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fencepost-control: open sqlite store:", err)
+			os.Exit(1)
+		}
+		st = sq
+		closer = sq.Close
+		defer closer()
+	case "memory":
+		st = store.NewMemory()
+	default:
+		fmt.Fprintf(os.Stderr, "fencepost-control: unsupported store %q\n", cfg.Store)
+		os.Exit(2)
+	}
 	srv := control.NewServer(cfg, st)
 	srv.SetLogger(logger)
 
@@ -49,15 +68,21 @@ func main() {
 	if cfg.AdminToken == "" {
 		logger.Warn("admin API disabled: set --admin-token or FENCEPOST_ADMIN_TOKEN to manage tenants")
 	}
+	storeLabel := cfg.Store
+	if cfg.Store == "sqlite" {
+		storeLabel = "sqlite:" + cfg.SQLitePath
+	}
 	logger.Info("fencepost-control starting",
 		"version", version.Version,
 		"listen", cfg.ListenAddr,
 		"authMode", cfg.AuthMode,
-		"store", "memory",
+		"store", storeLabel,
 		"cidr", cfg.DefaultCIDR,
 		"heartbeat", cfg.HeartbeatInterval.String(),
 	)
-	logger.Warn("using in-memory store: tenants, keys, and snapshots reset on restart (durable sqlite/firestore backends are pending)")
+	if cfg.Store == "memory" {
+		logger.Warn("using in-memory store: tenants, keys, and snapshots reset on restart (use --store=sqlite for durable state)")
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
