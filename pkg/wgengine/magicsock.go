@@ -23,7 +23,11 @@ import (
 	"github.com/radryc/fencepost/pkg/api"
 	"github.com/radryc/fencepost/pkg/disco"
 	"github.com/radryc/fencepost/pkg/nat"
+	"golang.zx2c4.com/wireguard/conn"
 )
+
+// BindSize is the batch size used by the MagicSock WireGuard bind.
+const BindSize = 1
 
 // Path type values reported in PathState and daemon status.
 const (
@@ -109,7 +113,32 @@ type MagicSock struct {
 	lastNotify    time.Time
 	pendingSTUN   map[[12]byte]chan stunResult
 	pendingProbes map[string]pendingProbe
+
+	bindCh     chan wgPacket
+	bindClosed chan struct{}
+	bindOpen   bool
 }
+
+type wgPacket struct {
+	data []byte
+	from netip.AddrPort
+}
+
+type magicEndpoint struct {
+	dst netip.AddrPort
+}
+
+var _ conn.Endpoint = (*magicEndpoint)(nil)
+
+func (e *magicEndpoint) ClearSrc()           {}
+func (e *magicEndpoint) SrcToString() string { return "" }
+func (e *magicEndpoint) DstToString() string { return e.dst.String() }
+func (e *magicEndpoint) DstToBytes() []byte {
+	b, _ := e.dst.MarshalBinary()
+	return b
+}
+func (e *magicEndpoint) DstIP() netip.Addr { return e.dst.Addr() }
+func (e *magicEndpoint) SrcIP() netip.Addr { return netip.Addr{} }
 
 // New validates cfg and constructs a MagicSock. Call Start to bind the UDP
 // socket and begin discovery.
@@ -172,6 +201,7 @@ func (m *MagicSock) Start(ctx context.Context) error {
 	m.listenSpecific = isSpecificHost(m.cfg.ListenAddr)
 	runCtx, cancel := context.WithCancel(ctx)
 	m.cancel = cancel
+	m.bindResetLocked()
 	m.started = true
 	m.wg.Add(1)
 	go m.readLoop(runCtx)
@@ -200,6 +230,7 @@ func (m *MagicSock) Close() error {
 		return nil
 	}
 	m.started = false
+	m.bindResetLocked()
 	cancel := m.cancel
 	conn := m.conn
 	m.mu.Unlock()
@@ -213,6 +244,111 @@ func (m *MagicSock) Close() error {
 	m.wg.Wait()
 	return nil
 }
+
+// BindResetLocked closes the current WireGuard receive channel, unblocking any
+// active ReceiveFunc with net.ErrClosed. Callers must hold m.mu.
+func (m *MagicSock) bindResetLocked() {
+	if m.bindOpen {
+		close(m.bindClosed)
+	}
+	m.bindOpen = false
+	m.bindCh = nil
+	m.bindClosed = nil
+}
+
+// Bind returns a wireguard-go conn.Bind adapter backed by this MagicSock's UDP
+// socket. Bind lifecycle (Open/Close) is independent from MagicSock.Start/Close
+// so WireGuard rebinds (for example on listen_port updates) do not disrupt
+// STUN/Disco discovery.
+func (m *MagicSock) Bind() conn.Bind { return &magicBind{m: m} }
+
+type magicBind struct {
+	m *MagicSock
+}
+
+var _ conn.Bind = (*magicBind)(nil)
+
+func (b *magicBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
+	m := b.m
+	m.mu.Lock()
+	if !m.started {
+		m.mu.Unlock()
+		return nil, 0, errors.New("wgengine: MagicSock is not started")
+	}
+	m.bindResetLocked()
+	ch := make(chan wgPacket, 256)
+	closed := make(chan struct{})
+	m.bindCh = ch
+	m.bindClosed = closed
+	m.bindOpen = true
+	actualPort := m.localAddr.Port()
+	m.mu.Unlock()
+
+	recv := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+		if len(packets) == 0 || len(sizes) == 0 || len(eps) == 0 {
+			return 0, errors.New("wgengine: empty receive batch")
+		}
+		for {
+			select {
+			case pkt := <-ch:
+				if len(pkt.data) > len(packets[0]) {
+					continue // oversized for caller buffer; drop
+				}
+				n := copy(packets[0], pkt.data)
+				sizes[0] = n
+				eps[0] = &magicEndpoint{dst: pkt.from}
+				return 1, nil
+			case <-closed:
+				return 0, net.ErrClosed
+			}
+		}
+	}
+	return []conn.ReceiveFunc{recv}, actualPort, nil
+}
+
+func (b *magicBind) Close() error {
+	m := b.m
+	m.mu.Lock()
+	m.bindResetLocked()
+	m.mu.Unlock()
+	return nil
+}
+
+func (b *magicBind) SetMark(_ uint32) error { return nil }
+
+func (b *magicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	me, ok := ep.(*magicEndpoint)
+	if !ok || me == nil {
+		return errors.New("wgengine: unexpected endpoint type")
+	}
+	m := b.m
+	m.mu.RLock()
+	pc := m.conn
+	m.mu.RUnlock()
+	if pc == nil {
+		return net.ErrClosed
+	}
+	dst := net.UDPAddrFromAddrPort(me.dst)
+	for _, buf := range bufs {
+		if len(buf) == 0 {
+			continue
+		}
+		if _, err := pc.WriteTo(buf, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *magicBind) ParseEndpoint(s string) (conn.Endpoint, error) {
+	cands := parseCandidateEndpoints([]string{s})
+	if len(cands) == 0 {
+		return nil, fmt.Errorf("wgengine: invalid endpoint %q", s)
+	}
+	return &magicEndpoint{dst: cands[0]}, nil
+}
+
+func (b *magicBind) BatchSize() int { return BindSize }
 
 // LocalAddr returns the bound UDP address.
 func (m *MagicSock) LocalAddr() netip.AddrPort {
@@ -509,18 +645,40 @@ func (m *MagicSock) readLoop(ctx context.Context) {
 		if m.handleSTUN(packet) {
 			continue
 		}
-		m.handleDisco(packet, from)
+		if m.handleDisco(packet, from) {
+			continue
+		}
+		m.handleWireGuard(packet, from)
 	}
 }
 
-func (m *MagicSock) handleDisco(packet []byte, from net.Addr) {
+func (m *MagicSock) handleWireGuard(packet []byte, from net.Addr) {
+	fromAP, ok := addrPortFromNetAddr(from)
+	if !ok || len(packet) == 0 {
+		return
+	}
+	m.mu.RLock()
+	ch := m.bindCh
+	m.mu.RUnlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- wgPacket{data: packet, from: fromAP}:
+	default:
+		// Drop when WireGuard's consumer is not keeping up, matching UDP
+		// socket-buffer drop behavior.
+	}
+}
+
+func (m *MagicSock) handleDisco(packet []byte, from net.Addr) bool {
 	msg, senderPub, err := m.endpoint.Open(packet)
 	if err != nil {
-		return
+		return false
 	}
 	fromAP, ok := addrPortFromNetAddr(from)
 	if !ok {
-		return
+		return true
 	}
 	now := m.cfg.Now()
 	switch msg.Type {
@@ -545,7 +703,7 @@ func (m *MagicSock) handleDisco(packet []byte, from net.Addr) {
 		}
 		m.mu.Unlock()
 		if !known {
-			return
+			return true
 		}
 		reply := disco.Message{
 			Type:       disco.TypePong,
@@ -556,12 +714,13 @@ func (m *MagicSock) handleDisco(packet []byte, from net.Addr) {
 		}
 		out, err := m.endpoint.Seal(senderPub, reply)
 		if err != nil {
-			return
+			return true
 		}
 		if conn := m.conn; conn != nil {
 			_, _ = conn.WriteTo(out, net.UDPAddrFromAddrPort(fromAP))
 		}
 	}
+	return true
 }
 
 // ProbePeer sends authenticated Disco Pings to all known endpoints for nodeID

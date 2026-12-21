@@ -1,0 +1,284 @@
+package wgengine
+
+import (
+	"context"
+	"crypto/ecdh"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+
+	"golang.zx2c4.com/wireguard/device"
+	wgtun "golang.zx2c4.com/wireguard/tun"
+
+	"github.com/radryc/fencepost/pkg/api"
+	tunpkg "github.com/radryc/fencepost/pkg/tun"
+)
+
+// EngineConfig configures a WireGuard Engine.
+type EngineConfig struct {
+	NodeID        string
+	NodeKey       *ecdh.PrivateKey // WireGuard NodeKey private key
+	Magic         *MagicSock
+	InterfaceName string       // default "fp0"
+	MTU           int          // default 1280
+	Tun           wgtun.Device // optional injected TUN (tests/embedding); created when nil
+	Logger        *slog.Logger
+}
+
+// Engine owns a wireguard-go device bound to MagicSock's UDP socket and a
+// platform TUN interface. Peer configuration is reconciled from the netmap.
+type Engine struct {
+	cfg    EngineConfig
+	logger *slog.Logger
+
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	dev     *device.Device
+	tunDev  wgtun.Device
+	iface   string
+	peers   map[string]string // nodeID -> peer NodeKey as UAPI hex
+}
+
+// NewEngine validates cfg and constructs an Engine. Call Start to create the
+// TUN (unless injected), bring up WireGuard, and bind MagicSock.
+func NewEngine(cfg EngineConfig) (*Engine, error) {
+	if strings.TrimSpace(cfg.NodeID) == "" {
+		return nil, errors.New("wgengine: NodeID is required")
+	}
+	if cfg.NodeKey == nil {
+		return nil, errors.New("wgengine: NodeKey is required")
+	}
+	if cfg.Magic == nil {
+		return nil, errors.New("wgengine: MagicSock is required")
+	}
+	if cfg.InterfaceName == "" {
+		cfg.InterfaceName = "fp0"
+	}
+	if cfg.MTU <= 0 {
+		cfg.MTU = 1280
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	return &Engine{
+		cfg:    cfg,
+		logger: cfg.Logger,
+		peers:  make(map[string]string),
+	}, nil
+}
+
+// Start creates/brings up the TUN device and WireGuard engine. The MagicSock
+// passed in the config must already be started.
+func (e *Engine) Start(ctx context.Context) error {
+	e.mu.Lock()
+	if e.started {
+		e.mu.Unlock()
+		return errors.New("wgengine: engine already started")
+	}
+	if e.closed {
+		e.mu.Unlock()
+		return errors.New("wgengine: engine is closed")
+	}
+	e.mu.Unlock()
+
+	tunDev := e.cfg.Tun
+	if tunDev == nil {
+		var err error
+		tunDev, err = tunpkg.Create(e.cfg.InterfaceName, e.cfg.MTU)
+		if err != nil {
+			return err
+		}
+	}
+	dev := device.NewDevice(tunDev, e.cfg.Magic.Bind(), newDeviceLogger(e.logger))
+	var sk device.NoisePrivateKey
+	copy(sk[:], e.cfg.NodeKey.Bytes())
+	clampNoisePrivateKey(&sk)
+	if err := dev.SetPrivateKey(sk); err != nil {
+		dev.Close()
+		return fmt.Errorf("wgengine: set WireGuard private key: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		dev.Close()
+		return err
+	}
+	if err := dev.Up(); err != nil {
+		dev.Close()
+		return fmt.Errorf("wgengine: bring up WireGuard device: %w", err)
+	}
+	iface := e.cfg.InterfaceName
+	if name, err := tunDev.Name(); err == nil && name != "" {
+		iface = name
+	}
+	e.mu.Lock()
+	e.dev = dev
+	e.tunDev = tunDev
+	e.iface = iface
+	e.peers = make(map[string]string)
+	e.started = true
+	e.mu.Unlock()
+	return nil
+}
+
+func clampNoisePrivateKey(sk *device.NoisePrivateKey) {
+	sk[0] &= 248
+	sk[31] &= 127
+	sk[31] |= 64
+}
+
+// InterfaceName returns the actual TUN/Wintun interface name.
+func (e *Engine) InterfaceName() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.iface
+}
+
+// Close brings the WireGuard device down and closes the TUN interface.
+func (e *Engine) Close() error {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil
+	}
+	e.closed = true
+	dev := e.dev
+	e.dev = nil
+	e.started = false
+	e.peers = make(map[string]string)
+	e.mu.Unlock()
+	if dev != nil {
+		dev.Close()
+	}
+	return nil
+}
+
+// UpdateNetmap reconciles WireGuard peers and allowed IPs with nm. Each peer
+// gets its IPv4 /32 (and optional IPv6 /128) allowed IP plus the best known
+// direct endpoint (measured MagicSock path first, then advertised candidates).
+func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
+	e.mu.Lock()
+	dev := e.dev
+	started := e.started
+	e.mu.Unlock()
+	if !started || dev == nil {
+		return errors.New("wgengine: engine is not started")
+	}
+	if nm == nil {
+		nm = &api.Netmap{}
+	}
+	paths := e.cfg.Magic.Paths()
+	var b strings.Builder
+	b.WriteString("replace_peers=true\n")
+	newPeers := make(map[string]string, len(nm.Peers))
+	for _, p := range nm.Peers {
+		if p.NodeKey == "" || p.IPv4 == "" {
+			continue
+		}
+		pubHex, err := nodeKeyHex(p.NodeKey)
+		if err != nil {
+			e.logger.Debug("skipping peer with invalid NodeKey", "peer", p.ID, "error", err)
+			continue
+		}
+		ip, err := netip.ParseAddr(p.IPv4)
+		if err != nil || !ip.Is4() {
+			continue
+		}
+		newPeers[p.ID] = pubHex
+		b.WriteString("public_key=" + pubHex + "\n")
+		if endpoint := choosePeerEndpoint(p, paths[p.ID]); endpoint != "" {
+			b.WriteString("endpoint=" + endpoint + "\n")
+		}
+		b.WriteString("allowed_ip=" + ip.String() + "/32\n")
+		if p.IPv6 != "" {
+			if ip6, err := netip.ParseAddr(p.IPv6); err == nil && ip6.Is6() {
+				b.WriteString("allowed_ip=" + ip6.String() + "/128\n")
+			}
+		}
+	}
+	b.WriteString("\n")
+	if err := dev.IpcSet(b.String()); err != nil {
+		return fmt.Errorf("wgengine: configure peers: %w", err)
+	}
+	e.mu.Lock()
+	e.peers = newPeers
+	e.mu.Unlock()
+	return nil
+}
+
+// SetPeerEndpoint updates one peer's WireGuard endpoint, for example after a
+// Disco probe or punch establishes a direct path.
+func (e *Engine) SetPeerEndpoint(nodeID, endpoint string) error {
+	if strings.TrimSpace(endpoint) == "" {
+		return nil
+	}
+	if len(parseCandidateEndpoints([]string{endpoint})) == 0 {
+		return fmt.Errorf("wgengine: invalid endpoint %q", endpoint)
+	}
+	e.mu.Lock()
+	dev := e.dev
+	pubHex, ok := e.peers[nodeID]
+	started := e.started
+	e.mu.Unlock()
+	if !started || dev == nil || !ok {
+		return nil
+	}
+	cfg := "public_key=" + pubHex + "\nendpoint=" + endpoint + "\n\n"
+	if err := dev.IpcSet(cfg); err != nil {
+		return fmt.Errorf("wgengine: update endpoint for %s: %w", nodeID, err)
+	}
+	return nil
+}
+
+// PeerCount returns the number of configured WireGuard peers.
+func (e *Engine) PeerCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.peers)
+}
+
+func choosePeerEndpoint(p api.NodeView, path PathState) string {
+	if path.Endpoint != "" {
+		if cands := parseCandidateEndpoints([]string{path.Endpoint}); len(cands) > 0 {
+			return cands[0].String()
+		}
+	}
+	cands := parseCandidateEndpoints(p.Endpoints)
+	if len(cands) == 0 {
+		return ""
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		return endpointPriority(cands[i]) < endpointPriority(cands[j])
+	})
+	return cands[0].String()
+}
+
+func nodeKeyHex(encoded string) (string, error) {
+	encoded = strings.TrimSpace(encoded)
+	if encoded == "" {
+		return "", errors.New("empty NodeKey")
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+		raw, err := enc.DecodeString(encoded)
+		if err == nil && len(raw) == 32 {
+			return hex.EncodeToString(raw), nil
+		}
+	}
+	return "", fmt.Errorf("NodeKey %q is not a base64-encoded 32-byte key", encoded)
+}
+
+func newDeviceLogger(l *slog.Logger) *device.Logger {
+	return &device.Logger{
+		Verbosef: func(format string, args ...any) {
+			l.Debug(strings.TrimSpace(fmt.Sprintf(format, args...)), "component", "wireguard")
+		},
+		Errorf: func(format string, args ...any) {
+			l.Warn(strings.TrimSpace(fmt.Sprintf(format, args...)), "component", "wireguard")
+		},
+	}
+}

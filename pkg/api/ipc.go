@@ -114,6 +114,10 @@ type DaemonStatus struct {
 	ReflexiveEndpoint        string       `json:"reflexiveEndpoint,omitempty"`
 	NATMapping               string       `json:"natMapping,omitempty"`
 	FastPolling              bool         `json:"fastPolling,omitempty"`
+	TUNInterface             string       `json:"tunInterface,omitempty"`
+	DataPlaneActive          bool         `json:"dataPlaneActive"`
+	DataPlanePeers           int          `json:"dataPlanePeers,omitempty"`
+	DataPlaneLastError       string       `json:"dataPlaneLastError,omitempty"`
 	DNSListenAddr            string       `json:"dnsListenAddr,omitempty"`
 	DNSRunning               bool         `json:"dnsRunning"`
 	DNSLastError             string       `json:"dnsLastError,omitempty"`

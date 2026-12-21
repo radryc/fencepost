@@ -39,6 +39,9 @@ type Options struct {
 	DiscoProbeTimeout    time.Duration
 	FastPollInterval     time.Duration
 	PunchLeadTime        time.Duration
+	TUNName              string                                                // TUN/Wintun interface name; "" / "off" disables the data plane
+	TUNMTU               int                                                   // default 1280
+	NewEngine            func(wgengine.EngineConfig) (*wgengine.Engine, error) // optional test/embedding hook
 	HeartbeatInterval    time.Duration
 	MapRefreshInterval   time.Duration
 	PollInterval         time.Duration
@@ -69,6 +72,12 @@ type Daemon struct {
 	meshMu     sync.Mutex
 	mesh       *wgengine.MagicSock
 	meshNodeID string
+
+	engineMu        sync.Mutex
+	engine          *wgengine.Engine
+	engineNodeID    string
+	engineAttempted bool
+	engineInitErr   string
 }
 
 const maxRecentEvents = 64
@@ -91,6 +100,18 @@ func New(opts Options) (*Daemon, error) {
 		discoListen = ""
 	}
 	opts.DiscoListen = discoListen
+	tunName := strings.TrimSpace(opts.TUNName)
+	switch strings.ToLower(tunName) {
+	case "", "off", "disabled", "none":
+		tunName = ""
+	}
+	opts.TUNName = tunName
+	if opts.TUNMTU <= 0 {
+		opts.TUNMTU = 1280
+	}
+	if opts.NewEngine == nil {
+		opts.NewEngine = wgengine.NewEngine
+	}
 	if opts.DiscoRefreshInterval <= 0 {
 		opts.DiscoRefreshInterval = 5 * time.Minute
 	}
@@ -196,6 +217,11 @@ func (d *Daemon) Status() api.DaemonStatus {
 			}
 		}
 	}
+	if eng := d.enginePtr(); eng != nil {
+		st.DataPlaneActive = true
+		st.TUNInterface = eng.InterfaceName()
+		st.DataPlanePeers = eng.PeerCount()
+	}
 	return st
 }
 
@@ -209,6 +235,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.bgCtx = runCtx
 	d.mu.Unlock()
 	defer d.closeMesh()
+	defer d.closeDataPlane()
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 1)
@@ -410,6 +437,112 @@ func (d *Daemon) closeMesh() {
 	}
 }
 
+func (d *Daemon) enginePtr() *wgengine.Engine {
+	d.engineMu.Lock()
+	defer d.engineMu.Unlock()
+	return d.engine
+}
+
+func (d *Daemon) closeDataPlane() {
+	d.engineMu.Lock()
+	e := d.engine
+	d.engine = nil
+	d.engineNodeID = ""
+	d.engineAttempted = false
+	d.engineInitErr = ""
+	d.engineMu.Unlock()
+	if e != nil {
+		_ = e.Close()
+	}
+	d.mu.Lock()
+	if d.status.DataPlane != DataPlaneInactive {
+		d.status.DataPlane = DataPlaneInactive
+	}
+	d.status.DataPlaneLastError = ""
+	d.mu.Unlock()
+}
+
+func (d *Daemon) ensureDataPlane(id *keys.Identity, mesh *wgengine.MagicSock) *wgengine.Engine {
+	if d.opts.TUNName == "" || mesh == nil {
+		return nil
+	}
+	d.engineMu.Lock()
+	defer d.engineMu.Unlock()
+	if d.engine != nil && d.engineNodeID == id.NodeID {
+		return d.engine
+	}
+	if d.engine != nil {
+		_ = d.engine.Close()
+		d.engine = nil
+		d.engineAttempted = false
+		d.engineInitErr = ""
+	}
+	if d.engineAttempted && d.engineNodeID == id.NodeID && d.engineInitErr != "" {
+		return nil
+	}
+	now := d.now().UTC()
+	e, err := d.opts.NewEngine(wgengine.EngineConfig{
+		NodeID:        id.NodeID,
+		NodeKey:       id.NodeKey(),
+		Magic:         mesh,
+		InterfaceName: d.opts.TUNName,
+		MTU:           d.opts.TUNMTU,
+		Logger:        d.log,
+	})
+	if err == nil {
+		err = e.Start(d.backgroundContext())
+	}
+	if err != nil {
+		if e != nil {
+			_ = e.Close()
+		}
+		d.engineAttempted = true
+		d.engineNodeID = id.NodeID
+		d.engineInitErr = err.Error()
+		d.mu.Lock()
+		d.status.DataPlane = fmt.Sprintf("unavailable (%v)", err)
+		d.status.DataPlaneLastError = err.Error()
+		d.mu.Unlock()
+		d.recordEvent(now, api.DaemonEventDoctorWarning, api.EventSeverityWarning,
+			"Data plane unavailable: "+err.Error(), "doctor")
+		return nil
+	}
+	d.engine = e
+	d.engineNodeID = id.NodeID
+	d.engineAttempted = true
+	d.engineInitErr = ""
+	d.mu.Lock()
+	d.status.DataPlane = fmt.Sprintf("tun %s ready (OS address/route/DNS configuration pending)", e.InterfaceName())
+	d.status.DataPlaneLastError = ""
+	d.mu.Unlock()
+	if nm := d.getNetmap(); nm != nil {
+		if err := e.UpdateNetmap(nm); err != nil {
+			d.log.Debug("initial WireGuard peer configuration failed", "error", err)
+		}
+	}
+	return e
+}
+
+func (d *Daemon) updateEngineNetmap(nm *api.Netmap) {
+	eng := d.enginePtr()
+	if eng == nil {
+		return
+	}
+	if err := eng.UpdateNetmap(nm); err != nil {
+		d.log.Debug("WireGuard netmap update failed", "error", err)
+	}
+}
+
+func (d *Daemon) updateEnginePeerEndpoint(peerID, endpoint string) {
+	eng := d.enginePtr()
+	if eng == nil || endpoint == "" {
+		return
+	}
+	if err := eng.SetPeerEndpoint(peerID, endpoint); err != nil {
+		d.log.Debug("WireGuard endpoint update failed", "peer", peerID, "error", err)
+	}
+}
+
 func (d *Daemon) backgroundContext() context.Context {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -550,6 +683,7 @@ func (d *Daemon) Ping(ctx context.Context, target string) (*PingResult, error) {
 		return nil, fmt.Errorf("peer %q is not in the current netmap", target)
 	}
 	if state, err := mesh.ProbePeer(ctx, target, nil, d.opts.DiscoProbeTimeout); err == nil {
+		d.updateEnginePeerEndpoint(target, state.Endpoint)
 		d.clearFastPoll()
 		return &PingResult{PeerID: target, State: *state}, nil
 	}
@@ -644,10 +778,12 @@ func (d *Daemon) scheduleProbe(mesh *wgengine.MagicSock, peerID string, endpoint
 		}
 		probeCtx, cancel := context.WithTimeout(bg, maxDaemonDuration(2*time.Second, d.opts.DiscoProbeTimeout))
 		defer cancel()
-		if _, err := mesh.ProbePeer(probeCtx, peerID, endpoints, d.opts.DiscoProbeTimeout); err != nil {
+		state, err := mesh.ProbePeer(probeCtx, peerID, endpoints, d.opts.DiscoProbeTimeout)
+		if err != nil {
 			d.log.Debug("disco probe after punch failed", "peer", peerID, "error", err)
 			return
 		}
+		d.updateEnginePeerEndpoint(peerID, state.Endpoint)
 		d.clearFastPoll()
 	}()
 }
@@ -775,6 +911,7 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 		if err := d.publishEndpoints(ctx, cl, cfg, mesh); err != nil {
 			d.log.Debug("publish endpoints failed", "error", d.formatError(err))
 		}
+		d.ensureDataPlane(id, mesh)
 	}
 
 	hbCtx, hbCancel := context.WithTimeout(ctx, 15*time.Second)
@@ -954,6 +1091,7 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 	if mesh := d.meshPtr(); mesh != nil {
 		mesh.UpdateNetmap(nm)
 	}
+	d.updateEngineNetmap(nm)
 }
 
 func (d *Daemon) markHeartbeatSuccess(hb *api.HeartbeatResponse, now time.Time) {
@@ -1111,6 +1249,7 @@ func (d *Daemon) setUnenrolled() {
 	d.lastPublishedEndpoints = nil
 	d.netmap = nil
 	d.mu.Unlock()
+	d.closeDataPlane()
 	d.closeMesh()
 }
 

@@ -54,6 +54,15 @@ func splitList(v string) []string {
 
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	defaultMTU := 1280
+	if v := envOr("FENCEPOST_MTU", ""); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			fmt.Fprintln(os.Stderr, "fencepostd: invalid FENCEPOST_MTU:", v)
+			os.Exit(2)
+		}
+		defaultMTU = n
+	}
 
 	fs := flag.NewFlagSet("fencepostd", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -62,6 +71,8 @@ func main() {
 	dnsListen := fs.String("dns-listen", envOr("FENCEPOST_DNS_LISTEN", "100.120.0.53:53"), "MagicDNS listen address, or 'off' to disable (env FENCEPOST_DNS_LISTEN)")
 	discoListen := fs.String("disco-listen", envOr("FENCEPOST_DISCO_LISTEN", ":41820"), "UDP address for MagicSock/STUN/Disco, or 'off' to disable (env FENCEPOST_DISCO_LISTEN)")
 	stunList := fs.String("stun", envOr("FENCEPOST_STUN_SERVERS", "stun.cloudflare.com:3478,stun.l.google.com:19302"), "comma-separated STUN servers for reflexive discovery (env FENCEPOST_STUN_SERVERS)")
+	tunName := fs.String("tun", envOr("FENCEPOST_TUN", "fp0"), "TUN interface name, or 'off' to disable the WireGuard data plane (env FENCEPOST_TUN)")
+	mtu := fs.Int("mtu", defaultMTU, "tunnel MTU (env FENCEPOST_MTU)")
 	heartbeatStr := fs.String("heartbeat-interval", envOr("FENCEPOST_HEARTBEAT_INTERVAL", ""), "override control-plane heartbeat interval, e.g. 120s (env FENCEPOST_HEARTBEAT_INTERVAL)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -76,6 +87,10 @@ func main() {
 	}
 	if fs.NArg() != 0 {
 		fmt.Fprintf(os.Stderr, "fencepostd: unexpected argument %q\n", fs.Arg(0))
+		os.Exit(2)
+	}
+	if *mtu <= 0 {
+		fmt.Fprintln(os.Stderr, "fencepostd: --mtu must be positive")
 		os.Exit(2)
 	}
 	var heartbeatOverride time.Duration
@@ -99,6 +114,8 @@ func main() {
 		DNSListen:         strings.TrimSpace(*dnsListen),
 		DiscoListen:       strings.TrimSpace(*discoListen),
 		STUNServers:       splitList(*stunList),
+		TUNName:           strings.TrimSpace(*tunName),
+		TUNMTU:            *mtu,
 		HeartbeatInterval: heartbeatOverride,
 		Logger:            logger,
 	}
@@ -115,6 +132,8 @@ func main() {
 		"dnsListen", opts.DNSListen,
 		"discoListen", opts.DiscoListen,
 		"stunServers", len(opts.STUNServers),
+		"tun", opts.TUNName,
+		"mtu", opts.TUNMTU,
 		"dataPlane", daemon.DataPlaneInactive,
 	)
 
