@@ -83,6 +83,8 @@ func main() {
 		portMapDefault = b
 	}
 	portMapping := fs.Bool("port-mapping", portMapDefault, "attempt automatic NAT-PMP/UPnP UDP port mapping (env FENCEPOST_PORT_MAPPING)")
+	otlpEndpoint := fs.String("otlp-endpoint", envOr("FENCEPOST_OTLP_ENDPOINT", ""), "optional OTLP/HTTP metrics collector URL (env FENCEPOST_OTLP_ENDPOINT)")
+	otlpIntervalStr := fs.String("otlp-interval", envOr("FENCEPOST_OTLP_INTERVAL", "30s"), "OTLP metrics export interval (env FENCEPOST_OTLP_INTERVAL)")
 	heartbeatStr := fs.String("heartbeat-interval", envOr("FENCEPOST_HEARTBEAT_INTERVAL", ""), "override control-plane heartbeat interval, e.g. 120s (env FENCEPOST_HEARTBEAT_INTERVAL)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -116,6 +118,11 @@ func main() {
 		}
 		heartbeatOverride = d
 	}
+	otlpInterval, err := parseDurationOrSeconds(*otlpIntervalStr)
+	if err != nil || otlpInterval <= 0 {
+		fmt.Fprintln(os.Stderr, "fencepostd: invalid --otlp-interval:", *otlpIntervalStr)
+		os.Exit(2)
+	}
 
 	resolvedStateDir := client.ResolveStateDir(*stateDir)
 	opts := daemon.Options{
@@ -127,6 +134,8 @@ func main() {
 		TUNName:           strings.TrimSpace(*tunName),
 		TUNMTU:            *mtu,
 		PortMapping:       *portMapping,
+		OTLPEndpoint:      strings.TrimSpace(*otlpEndpoint),
+		OTLPInterval:      otlpInterval,
 		HeartbeatInterval: heartbeatOverride,
 		Logger:            logger,
 	}
@@ -146,6 +155,7 @@ func main() {
 		"tun", opts.TUNName,
 		"mtu", opts.TUNMTU,
 		"portMapping", opts.PortMapping,
+		"otlpEndpoint", opts.OTLPEndpoint,
 		"dataPlane", daemon.DataPlaneInactive,
 	)
 

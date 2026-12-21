@@ -21,6 +21,7 @@ import (
 	"github.com/radryc/fencepost/pkg/ipc"
 	"github.com/radryc/fencepost/pkg/keys"
 	"github.com/radryc/fencepost/pkg/magicdns"
+	"github.com/radryc/fencepost/pkg/telemetry"
 	tunpkg "github.com/radryc/fencepost/pkg/tun"
 	"github.com/radryc/fencepost/pkg/version"
 	"github.com/radryc/fencepost/pkg/wgengine"
@@ -47,8 +48,11 @@ type Options struct {
 	PortMapping          bool
 	FastPollInterval     time.Duration
 	PunchLeadTime        time.Duration
-	TUNName              string                                                // TUN/Wintun interface name; "" / "off" disables the data plane
-	TUNMTU               int                                                   // default 1280
+	TUNName              string // TUN/Wintun interface name; "" / "off" disables the data plane
+	TUNMTU               int    // default 1280
+	OTLPEndpoint         string // optional OTLP/HTTP metrics collector URL
+	OTLPInterval         time.Duration
+	OTLPExporter         *telemetry.Exporter                                   // optional test/embedding hook
 	NewEngine            func(wgengine.EngineConfig) (*wgengine.Engine, error) // optional test/embedding hook
 	HeartbeatInterval    time.Duration
 	MapRefreshInterval   time.Duration
@@ -121,6 +125,9 @@ func New(opts Options) (*Daemon, error) {
 	opts.TUNName = tunName
 	if opts.TUNMTU <= 0 {
 		opts.TUNMTU = 1280
+	}
+	if opts.OTLPInterval <= 0 {
+		opts.OTLPInterval = 30 * time.Second
 	}
 	if opts.NewEngine == nil {
 		opts.NewEngine = wgengine.NewEngine
@@ -314,6 +321,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	initCancel()
 	d.startDNS(runCtx, &wg)
+	if d.opts.OTLPEndpoint != "" || d.opts.OTLPExporter != nil {
+		wg.Add(1)
+		go d.telemetryLoop(runCtx, &wg)
+	}
 
 	for {
 		timer := time.NewTimer(d.waitInterval())
@@ -347,6 +358,38 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 			tickCancel()
 			d.startDNS(runCtx, &wg)
+		}
+	}
+}
+
+func (d *Daemon) telemetryLoop(ctx context.Context, wg *sync.WaitGroup) {
+	defer wg.Done()
+	exp := d.opts.OTLPExporter
+	if exp == nil {
+		exp = &telemetry.Exporter{Endpoint: d.opts.OTLPEndpoint, Version: version.Version}
+	}
+	interval := d.opts.OTLPInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	export := func() {
+		st := d.Status()
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := exp.Export(cctx, &st, d.now().UTC())
+		cancel()
+		if err != nil {
+			d.log.Debug("telemetry export failed", "error", err)
+		}
+	}
+	export()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			export()
 		}
 	}
 }
