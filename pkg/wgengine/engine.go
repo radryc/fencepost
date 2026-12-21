@@ -17,6 +17,8 @@ import (
 	wgtun "golang.zx2c4.com/wireguard/tun"
 
 	"github.com/radryc/fencepost/pkg/api"
+	fpfilter "github.com/radryc/fencepost/pkg/filter"
+	"github.com/radryc/fencepost/pkg/policy"
 	tunpkg "github.com/radryc/fencepost/pkg/tun"
 )
 
@@ -43,6 +45,7 @@ type Engine struct {
 	managedTun   bool // true when Engine created the TUN and should configure OS networking
 	dev          *device.Device
 	tunDev       wgtun.Device
+	filter       *fpfilter.Device
 	iface        string
 	peers        map[string]string // nodeID -> peer NodeKey as UAPI hex
 	planKey      string
@@ -105,7 +108,8 @@ func (e *Engine) Start(ctx context.Context) error {
 			return err
 		}
 	}
-	dev := device.NewDevice(tunDev, e.cfg.Magic.Bind(), newDeviceLogger(e.logger))
+	filterDev := fpfilter.Wrap(tunDev)
+	dev := device.NewDevice(filterDev, e.cfg.Magic.Bind(), newDeviceLogger(e.logger))
 	var sk device.NoisePrivateKey
 	copy(sk[:], e.cfg.NodeKey.Bytes())
 	clampNoisePrivateKey(&sk)
@@ -128,6 +132,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
 	e.dev = dev
 	e.tunDev = tunDev
+	e.filter = filterDev
 	e.iface = iface
 	e.managedTun = managedTun
 	e.peers = make(map[string]string)
@@ -159,6 +164,7 @@ func (e *Engine) Close() error {
 	e.closed = true
 	dev := e.dev
 	e.dev = nil
+	e.filter = nil
 	e.started = false
 	e.peers = make(map[string]string)
 	e.planKey = ""
@@ -229,8 +235,26 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	e.mu.Lock()
 	e.peers = newPeers
 	e.mu.Unlock()
+	filterErr := e.updateFilter(nm)
 	e.reconcileOS(nm)
 	e.reconcileDNS(nm)
+	return filterErr
+}
+
+func (e *Engine) updateFilter(nm *api.Netmap) error {
+	e.mu.Lock()
+	f := e.filter
+	e.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	compiled, err := policy.Compile(nm.Policy, nm.Self, nm.Peers)
+	if err != nil {
+		f.SetDenyAll()
+		e.logger.Warn("invalid ACL policy; receiver filter is failing closed", "error", err)
+		return fmt.Errorf("wgengine: compile ACL policy: %w", err)
+	}
+	f.SetPolicy(compiled)
 	return nil
 }
 

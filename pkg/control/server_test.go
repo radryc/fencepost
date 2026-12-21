@@ -400,6 +400,12 @@ func TestFullMeshLifecycle(t *testing.T) {
 	if status, _ := h.admin(http.MethodPut, "/v1/tenants/acme/networks/default/policy", h.token, []byte(`{not-json`)); status != http.StatusBadRequest {
 		t.Fatalf("invalid policy status = %d, want 400", status)
 	}
+	if status, raw := h.admin(http.MethodPut, "/v1/tenants/acme/networks/default/policy", h.token, []byte(`{"acls":[{"action":"bogus","src":["*"],"dst":["*:*"]}]}`)); status != http.StatusBadRequest || !strings.Contains(string(raw), "invalid_policy") {
+		t.Fatalf("invalid schema policy = %d %s, want 400 invalid_policy", status, raw)
+	}
+	if status, raw := h.admin(http.MethodPut, "/v1/tenants/acme/networks/default/policy", h.token, []byte(`{"acls":[{"action":"accept","src":["group:missing"],"dst":["*:*"]}]}`)); status != http.StatusBadRequest {
+		t.Fatalf("unknown group policy = %d %s, want 400", status, raw)
+	}
 
 	// Custom MagicDNS overrides: CRUD, validation, and netmap delivery.
 	status, raw = h.admin(http.MethodPost, "/v1/tenants/acme/networks/default/dns-records", h.token, map[string]any{

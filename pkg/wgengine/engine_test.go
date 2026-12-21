@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -254,6 +255,108 @@ func TestEngineOSConfigErrorSurfaced(t *testing.T) {
 	if len(eng.Routes()) != 0 || len(eng.ExcludedUplinks()) != 0 {
 		t.Fatalf("failed plan should not be recorded: routes=%v excluded=%v", eng.Routes(), eng.ExcludedUplinks())
 	}
+}
+
+func TestEngineReceiverACLPolicy(t *testing.T) {
+	idA := newKeyIdentity(t)
+	idB := newKeyIdentity(t)
+	sockA := startSock(t, "node-a", idA)
+	sockB := startSock(t, "node-b", idB)
+	tunA := newFakeTUN("fp0", 1280)
+	tunB := newFakeTUN("fp0", 1280)
+
+	engA, err := NewEngine(EngineConfig{NodeID: "node-a", NodeKey: idA.NodeKey(), Magic: sockA, Tun: tunA, Logger: quietLog()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engB, err := NewEngine(EngineConfig{NodeID: "node-b", NodeKey: idB.NodeKey(), Magic: sockB, Tun: tunB, Logger: quietLog()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = engB.Close()
+		_ = engA.Close()
+	})
+	if err := engA.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := engB.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	nmA := &api.Netmap{Peers: []api.NodeView{{
+		ID: "node-b", Hostname: "beta", IPv4: "100.120.0.2",
+		NodeKey: idB.NodePublic, DiscoKey: idB.DiscoPublic, Endpoints: sockB.Endpoints(),
+	}}}
+	nmB := &api.Netmap{
+		Self: api.NodeView{ID: "node-b", Hostname: "beta", IPv4: "100.120.0.2", Tags: []string{"tag:server"}},
+		Peers: []api.NodeView{{
+			ID: "node-a", Hostname: "alpha", IPv4: "100.120.0.1", Tags: []string{"tag:client"},
+			NodeKey: idA.NodePublic, DiscoKey: idA.DiscoPublic, Endpoints: sockA.Endpoints(),
+		}},
+		Policy: json.RawMessage(`{"acls":[{"action":"accept","src":["tag:client"],"dst":["tag:server:443"]}]}`),
+	}
+	sockA.UpdateNetmap(nmA)
+	sockB.UpdateNetmap(nmB)
+	if err := engB.UpdateNetmap(nmB); err != nil {
+		t.Fatalf("UpdateNetmap B: %v", err)
+	}
+	if err := engA.UpdateNetmap(nmA); err != nil {
+		t.Fatalf("UpdateNetmap A: %v", err)
+	}
+
+	// Port 22 is denied; the packet must not reach B's TUN.
+	denied := testTCPPacket(t, "100.120.0.1", "100.120.0.2", 22, "ssh-denied")
+	if err := tunA.inject(denied); err != nil {
+		t.Fatal(err)
+	}
+	if pkt, err := tunB.nextPacket(500 * time.Millisecond); err == nil {
+		t.Fatalf("denied packet reached B TUN: %x", pkt)
+	}
+
+	// Port 443 is accepted.
+	allowed := testTCPPacket(t, "100.120.0.1", "100.120.0.2", 443, "https-allowed")
+	if err := tunA.inject(allowed); err != nil {
+		t.Fatal(err)
+	}
+	got, err := tunB.nextPacket(5 * time.Second)
+	if err != nil {
+		t.Fatalf("allowed packet not delivered: %v", err)
+	}
+	if !bytes.Equal(got, allowed) {
+		t.Fatalf("received %x, want %x", got, allowed)
+	}
+
+	// An invalid policy must fail closed (deny all).
+	badNM := *nmB
+	badNM.Policy = json.RawMessage(`{"acls":[{"action":"bogus","src":["*"],"dst":["*:*"]}]}`)
+	if err := engB.UpdateNetmap(&badNM); err == nil {
+		t.Fatal("expected invalid policy error")
+	}
+	if err := tunA.inject(allowed); err != nil {
+		t.Fatal(err)
+	}
+	if pkt, err := tunB.nextPacket(500 * time.Millisecond); err == nil {
+		t.Fatalf("packet reached TUN despite fail-closed policy: %x", pkt)
+	}
+}
+
+func testTCPPacket(t *testing.T, src, dst string, dstPort uint16, payload string) []byte {
+	t.Helper()
+	srcIP := netip.MustParseAddr(src).As4()
+	dstIP := netip.MustParseAddr(dst).As4()
+	total := 24 + len(payload)
+	pkt := make([]byte, total)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(total))
+	pkt[8] = 64
+	pkt[9] = 6 // TCP
+	copy(pkt[12:16], srcIP[:])
+	copy(pkt[16:20], dstIP[:])
+	binary.BigEndian.PutUint16(pkt[20:22], 12345)
+	binary.BigEndian.PutUint16(pkt[22:24], dstPort)
+	copy(pkt[24:], payload)
+	return pkt
 }
 
 func TestEngineDNSConfigErrorSurfaced(t *testing.T) {

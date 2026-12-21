@@ -20,6 +20,7 @@ import (
 	"github.com/radryc/fencepost/pkg/auth"
 	"github.com/radryc/fencepost/pkg/ipam"
 	"github.com/radryc/fencepost/pkg/keys"
+	"github.com/radryc/fencepost/pkg/policy"
 	"github.com/radryc/fencepost/pkg/store"
 	"github.com/radryc/fencepost/pkg/version"
 )
@@ -555,6 +556,10 @@ func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
 		writeError(w, api.ErrBadRequest("invalid_policy", "policy body must be a JSON object"))
+		return
+	}
+	if err := policy.Validate(json.RawMessage(trimmed)); err != nil {
+		writeError(w, api.ErrBadRequest("invalid_policy", "%s", err.Error()))
 		return
 	}
 	net, err := s.store.PutPolicy(r.Context(), r.PathValue("tenantID"), r.PathValue("networkID"), json.RawMessage(trimmed))
