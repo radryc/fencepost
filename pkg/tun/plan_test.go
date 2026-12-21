@@ -58,6 +58,7 @@ func TestPlanNetworkCGNATOverlapUsesPerPeerRoutes(t *testing.T) {
 		InterfaceName: "fp0",
 		IPv4:          mustAddr(t, "100.120.0.5"),
 		IPv6:          mustAddr(t, "fd46:706f:7374::5"),
+		MagicDNSIP:    mustAddr(t, "100.120.0.53"),
 		MeshCIDR:      mustPrefix(t, "100.120.0.0/13"),
 		PeerIPs: []netip.Addr{
 			mustAddr(t, "100.120.0.7"),
@@ -83,8 +84,17 @@ func TestPlanNetworkCGNATOverlapUsesPerPeerRoutes(t *testing.T) {
 	if plan.MTU != 1400 {
 		t.Fatalf("MTU = %d", plan.MTU)
 	}
-	if len(plan.Addresses) != 2 || plan.Addresses[0].String() != "100.120.0.5/32" || plan.Addresses[1].String() != "fd46:706f:7374::5/128" {
+	if len(plan.Addresses) != 3 || plan.Addresses[0].String() != "100.120.0.5/32" || plan.Addresses[1].String() != "100.120.0.53/32" || plan.Addresses[2].String() != "fd46:706f:7374::5/128" {
 		t.Fatalf("addresses = %v", plan.Addresses)
+	}
+	// MagicDNS IP outside the mesh CIDR is rejected.
+	if _, err := PlanNetwork(NetworkConfig{
+		InterfaceName: "fp0",
+		IPv4:          mustAddr(t, "100.120.0.5"),
+		MagicDNSIP:    mustAddr(t, "10.0.0.53"),
+		MeshCIDR:      mustPrefix(t, "100.120.0.0/13"),
+	}); err == nil {
+		t.Fatal("expected MagicDNS IP outside mesh CIDR to fail plan")
 	}
 	wantRoutes := []string{"100.120.0.6/32", "100.120.0.7/32", "100.121.0.8/32"}
 	gotRoutes := make([]string, len(plan.Routes))

@@ -75,6 +75,10 @@ type Daemon struct {
 	mesh       *wgengine.MagicSock
 	meshNodeID string
 
+	dnsMu              sync.Mutex
+	dnsStarted         bool
+	dnsBindErrReported bool
+
 	engineMu        sync.Mutex
 	engine          *wgengine.Engine
 	engineNodeID    string
@@ -262,13 +266,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}()
 	}
 
-	d.startDNS(runCtx, &wg)
-
+	// The initial refresh may create the TUN and assign the reserved MagicDNS
+	// IP, so start MagicDNS after it rather than before.
 	initCtx, initCancel := context.WithTimeout(runCtx, 20*time.Second)
 	if err := d.refresh(initCtx, true); err != nil {
 		d.log.Warn("initial control-plane sync failed", "error", d.formatError(err))
 	}
 	initCancel()
+	d.startDNS(runCtx, &wg)
 
 	for {
 		timer := time.NewTimer(d.waitInterval())
@@ -294,12 +299,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 				}
 			}
 			puCancel()
+			d.startDNS(runCtx, &wg)
 		case <-timer.C:
 			tickCtx, tickCancel := context.WithTimeout(runCtx, 20*time.Second)
 			if err := d.refresh(tickCtx, false); err != nil {
 				d.log.Debug("control-plane refresh failed", "error", d.formatError(err))
 			}
 			tickCancel()
+			d.startDNS(runCtx, &wg)
 		}
 	}
 }
@@ -335,14 +342,27 @@ func (d *Daemon) startDNS(ctx context.Context, wg *sync.WaitGroup) {
 	if d.opts.DNSListen == "" {
 		return
 	}
-	pc, err := net.ListenPacket("udp", d.opts.DNSListen)
-	if err != nil {
-		d.setDNSStatus("", false, err.Error())
-		d.recordEvent(d.now().UTC(), api.DaemonEventDoctorWarning, api.EventSeverityWarning,
-			fmt.Sprintf("MagicDNS disabled: could not bind UDP listener %s: %v", d.opts.DNSListen, err), "doctor")
-		d.log.Warn("magicdns disabled: could not bind UDP listener", "addr", d.opts.DNSListen, "error", err)
+	d.dnsMu.Lock()
+	if d.dnsStarted {
+		d.dnsMu.Unlock()
 		return
 	}
+	pc, err := net.ListenPacket("udp", d.opts.DNSListen)
+	if err != nil {
+		report := !d.dnsBindErrReported
+		d.dnsBindErrReported = true
+		d.dnsMu.Unlock()
+		d.setDNSStatus("", false, err.Error())
+		if report {
+			d.recordEvent(d.now().UTC(), api.DaemonEventDoctorWarning, api.EventSeverityWarning,
+				fmt.Sprintf("MagicDNS disabled: could not bind UDP listener %s: %v", d.opts.DNSListen, err), "doctor")
+			d.log.Warn("magicdns disabled: could not bind UDP listener", "addr", d.opts.DNSListen, "error", err)
+		}
+		return
+	}
+	d.dnsStarted = true
+	d.dnsBindErrReported = false
+	d.dnsMu.Unlock()
 	actualAddr := pc.LocalAddr().String()
 	tcpLn, tcpErr := net.Listen("tcp", actualAddr)
 	dnsErr := ""

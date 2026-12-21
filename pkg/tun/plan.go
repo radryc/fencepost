@@ -15,6 +15,7 @@ type NetworkConfig struct {
 	InterfaceName  string
 	IPv4           netip.Addr
 	IPv6           netip.Addr
+	MagicDNSIP     netip.Addr
 	MeshCIDR       netip.Prefix
 	PeerIPs        []netip.Addr
 	UplinkPrefixes []netip.Prefix
@@ -92,6 +93,17 @@ func PlanNetwork(cfg NetworkConfig) (RoutePlan, error) {
 		MTU:           mtu,
 		MeshCIDR:      mesh,
 		Addresses:     []netip.Prefix{netip.PrefixFrom(ipv4, 32)},
+	}
+	// The reserved MagicDNS IP is assigned locally as a /32 so the embedded
+	// resolver can bind it and the kernel delivers queries locally instead of
+	// sending them out the tunnel. This is not routed onto the wire.
+	if magic := cfg.MagicDNSIP.Unmap(); magic.IsValid() && magic.Is4() {
+		if !mesh.Contains(magic) {
+			return RoutePlan{}, fmt.Errorf("tun: MagicDNS IP %s is outside mesh CIDR %s", magic, mesh)
+		}
+		if magic != ipv4 {
+			plan.Addresses = append(plan.Addresses, netip.PrefixFrom(magic, 32))
+		}
 	}
 	if ipv6 := cfg.IPv6.Unmap(); ipv6.IsValid() && ipv6.Is6() {
 		plan.Addresses = append(plan.Addresses, netip.PrefixFrom(ipv6, 128))

@@ -163,11 +163,14 @@ Check status and OS state:
 sudo fencepost status
 # Expected: Data plane active, tun fp0, split DNS domains, routes, MagicDNS listening.
 
-ip -4 addr show fp0            # node mesh IPv4/32 assigned
+ip -4 addr show fp0            # node mesh IPv4/32 and reserved MagicDNS IP/32 assigned
 ip link show fp0               # UP, mtu 1280
 ip route show | grep 100.120   # mesh route or per-peer /32 routes
 resolvectl status fp0          # DNS 100.120.0.53, domains fp.internal search + ~strata.*
 resolvectl query <peer>.fp.internal
+
+# The embedded resolver listens on the reserved MagicDNS IP/32 assigned to fp0:
+ss -lunp | grep 100.120.0.53
 ```
 
 On systems using `resolvconf` instead of systemd-resolved:
@@ -185,6 +188,21 @@ ip link show fp0               # interface no longer exists
 ip route show | grep 100.120   # routes removed
 resolvectl status | grep -A3 fp0 || true   # link DNS reverted
 ```
+
+### Testing privileged TUN/route steps without sudo
+
+If sudo is unavailable but unprivileged user namespaces are enabled, the TUN/route/DNS integration can be exercised in an isolated user+network namespace:
+
+```bash
+unshare -Urn bash -c '
+  ip link set lo up
+  # run fencepost-control, fencepost join, and fencepostd here;
+  # point DBUS_SYSTEM_BUS_ADDRESS at a non-existent bus and put a fake
+  # resolvconf earlier in PATH to capture split-DNS apply/revert calls
+'
+```
+
+This verifies real TUN creation, node/DNS `/32` addresses, mesh/CGNAT routes, MagicDNS binding/answers, and `down` cleanup without modifying the host network or DNS configuration.
 
 ### CGNAT overlap handling test
 

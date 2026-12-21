@@ -286,6 +286,15 @@ func (e *Engine) reconcileOS(nm *api.Netmap) {
 			ipv6 = a
 		}
 	}
+	var magicIP netip.Addr
+	if nm.MagicDNSIP != "" {
+		a, err := netip.ParseAddr(nm.MagicDNSIP)
+		if err != nil || !a.Is4() {
+			e.setOSConfigErr(fmt.Errorf("invalid MagicDNS IP %q", nm.MagicDNSIP))
+			return
+		}
+		magicIP = a.Unmap()
+	}
 	peerIPs := make([]netip.Addr, 0, len(nm.Peers))
 	for _, p := range nm.Peers {
 		if a, err := netip.ParseAddr(p.IPv4); err == nil && a.Is4() {
@@ -301,6 +310,7 @@ func (e *Engine) reconcileOS(nm *api.Netmap) {
 		InterfaceName:  iface,
 		IPv4:           ip,
 		IPv6:           ipv6,
+		MagicDNSIP:     magicIP,
 		MeshCIDR:       cidr,
 		PeerIPs:        peerIPs,
 		UplinkPrefixes: uplinks,
