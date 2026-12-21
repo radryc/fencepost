@@ -82,8 +82,11 @@ func NewMonoFS(path string) (*MonoFS, error) {
 // synchronous).
 func (s *MonoFS) Close() error { return nil }
 
-func (s *MonoFS) loadSnapshot(snap *monoSnapshot) {
+func memoryFromSnapshot(snap *monoSnapshot) *Memory {
 	m := NewMemory()
+	if snap == nil {
+		return m
+	}
 	if snap.Tenants != nil {
 		m.tenants = snap.Tenants
 	}
@@ -133,11 +136,10 @@ func (s *MonoFS) loadSnapshot(snap *monoSnapshot) {
 			m.deviceAuth[hash] = rec
 		}
 	}
-	s.mem = m
+	return m
 }
 
-func (s *MonoFS) buildSnapshot() *monoSnapshot {
-	m := s.mem
+func snapshotFromMemory(m *Memory) *monoSnapshot {
 	snap := &monoSnapshot{
 		Version:    1,
 		Tenants:    m.tenants,
@@ -169,6 +171,14 @@ func (s *MonoFS) buildSnapshot() *monoSnapshot {
 		}
 	}
 	return snap
+}
+
+func (s *MonoFS) loadSnapshot(snap *monoSnapshot) {
+	s.mem = memoryFromSnapshot(snap)
+}
+
+func (s *MonoFS) buildSnapshot() *monoSnapshot {
+	return snapshotFromMemory(s.mem)
 }
 
 func (s *MonoFS) saveLocked() error {

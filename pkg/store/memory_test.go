@@ -37,6 +37,15 @@ func storeFactories() []storeFactory {
 			t.Cleanup(func() { _ = st.Close() })
 			return st
 		}},
+		{name: "firestore", open: func(t *testing.T) Store {
+			_, ts := newFakeFirestore(t)
+			st, err := OpenFirestore(FirestoreOptions{ProjectID: "test", BaseURL: ts.URL, HTTPClient: ts.Client()})
+			if err != nil {
+				t.Fatalf("OpenFirestore: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			return st
+		}},
 	}
 }
 

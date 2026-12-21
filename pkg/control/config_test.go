@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"flag"
-	"strings"
 	"testing"
 	"time"
 )
@@ -59,8 +58,12 @@ func TestParseConfigEnvAndFlags(t *testing.T) {
 
 func TestParseConfigValidationAndHelp(t *testing.T) {
 	var errBuf bytes.Buffer
-	if _, err := ParseConfig([]string{"--auth-mode", "firebase"}, envMap(nil), &errBuf); err == nil || !strings.Contains(err.Error(), "not implemented") {
-		t.Fatalf("firebase auth-mode error = %v, want not implemented", err)
+	if _, err := ParseConfig([]string{"--auth-mode", "firebase"}, envMap(nil), &errBuf); err == nil {
+		t.Fatal("expected firebase without --gcp-project to fail validation")
+	}
+	firebaseCfg, err := ParseConfig([]string{"--auth-mode", "firebase", "--gcp-project", "demo-project"}, envMap(nil), &errBuf)
+	if err != nil || firebaseCfg.GCPProject != "demo-project" || firebaseCfg.FirebaseJWKSURL == "" {
+		t.Fatalf("firebase config = %+v err=%v", firebaseCfg, err)
 	}
 	if _, err := ParseConfig([]string{"--auth-mode", "oidc"}, envMap(nil), &errBuf); err == nil {
 		t.Fatal("expected oidc without issuer/audience to fail validation")
@@ -75,8 +78,12 @@ func TestParseConfigValidationAndHelp(t *testing.T) {
 	if oidcCfg.AuthMode != "oidc" || oidcCfg.OIDCIssuer != "https://issuer.example.test" || len(oidcCfg.PlatformAdmins) != 2 {
 		t.Fatalf("oidc config = %+v", oidcCfg)
 	}
-	if _, err := ParseConfig([]string{"--store", "firestore"}, envMap(nil), &errBuf); err == nil || !strings.Contains(err.Error(), "not implemented") {
-		t.Fatalf("firestore store error = %v, want not implemented", err)
+	if _, err := ParseConfig([]string{"--store", "firestore"}, envMap(nil), &errBuf); err == nil {
+		t.Fatal("expected firestore without --gcp-project to fail validation")
+	}
+	firestoreCfg, err := ParseConfig([]string{"--store", "firestore", "--gcp-project", "demo-project"}, envMap(nil), &errBuf)
+	if err != nil || firestoreCfg.Store != "firestore" || firestoreCfg.GCPProject != "demo-project" {
+		t.Fatalf("firestore config = %+v err=%v", firestoreCfg, err)
 	}
 	if _, err := ParseConfig([]string{"--store", "sqlite", "--sqlite-path", ""}, envMap(nil), &errBuf); err == nil {
 		t.Fatal("expected empty sqlite path to be rejected")

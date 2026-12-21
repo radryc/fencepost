@@ -12,6 +12,7 @@
     data: {},
     message: null,
     pendingCode: "",
+    firebaseAuth: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -82,6 +83,86 @@
       "API: " + (apiBase() || "(same origin)") +
       " · auth: " + (state.config.authMode || "invite") +
       (state.config.domain ? " · " + state.config.domain : "");
+    configureLoginUI();
+  }
+
+  function firebaseConfigured() {
+    const f = state.config.firebase || {};
+    return Boolean(f.apiKey && f.authDomain && f.projectId);
+  }
+
+  function configureLoginUI() {
+    const btn = $("firebase-login");
+    if (!btn) return;
+    const enabled = firebaseConfigured();
+    btn.classList.toggle("hidden", !enabled);
+    if (enabled) {
+      const provider = (state.config.firebase.provider || "google").toLowerCase();
+      btn.textContent = "Sign in with Firebase (" + provider + ")";
+      $("login-help").textContent =
+        "Sign in through the runtime-configured Firebase web project, or paste a platform admin/OIDC token.";
+    }
+  }
+
+  function loadScriptOnce(src) {
+    return new Promise((resolve, reject) => {
+      const existing = document.querySelector(`script[data-src="${src}"]`);
+      if (existing) {
+        if (existing.dataset.loaded === "1") resolve();
+        else existing.addEventListener("load", () => resolve(), { once: true });
+        return;
+      }
+      const script = document.createElement("script");
+      script.src = src;
+      script.async = true;
+      script.dataset.src = src;
+      script.addEventListener("load", () => { script.dataset.loaded = "1"; resolve(); }, { once: true });
+      script.addEventListener("error", () => reject(new Error("failed to load " + src)), { once: true });
+      document.head.appendChild(script);
+    });
+  }
+
+  async function ensureFirebaseAuth() {
+    if (state.firebaseAuth) return state.firebaseAuth;
+    if (!firebaseConfigured()) throw new Error("Firebase is not configured in /config.json");
+    if (!window.firebase) {
+      await loadScriptOnce("https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js");
+      await loadScriptOnce("https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js");
+    }
+    const cfg = state.config.firebase;
+    const app = window.firebase.apps && window.firebase.apps.length
+      ? window.firebase.app()
+      : window.firebase.initializeApp({
+          apiKey: cfg.apiKey,
+          authDomain: cfg.authDomain,
+          projectId: cfg.projectId,
+          appId: cfg.appId,
+          messagingSenderId: cfg.messagingSenderId,
+        });
+    state.firebaseAuth = window.firebase.auth(app);
+    return state.firebaseAuth;
+  }
+
+  async function signInWithFirebasePopup() {
+    try {
+      const auth = await ensureFirebaseAuth();
+      const providerName = String((state.config.firebase || {}).provider || "google").toLowerCase();
+      let provider;
+      if (providerName === "github") provider = new window.firebase.auth.GithubAuthProvider();
+      else if (providerName === "email") {
+        flash("Email/password sign-in is not enabled in the popup flow; configure Google or GitHub or paste a token", "error");
+        return;
+      } else provider = new window.firebase.auth.GoogleAuthProvider();
+      const cred = await auth.signInWithPopup(provider);
+      if (!cred || !cred.user) throw new Error("Firebase sign-in returned no user");
+      const token = await cred.user.getIdToken();
+      flash("Signed in as " + (cred.user.email || cred.user.uid), "ok");
+      await connect(token);
+    } catch (err) {
+      const code = err && err.code ? " (" + err.code + ")" : "";
+      flash("Firebase sign-in failed: " + (err && err.message ? err.message : err) + code, "error");
+    }
+    render();
   }
 
   function isConnected() {
@@ -89,7 +170,7 @@
   }
 
   function showLoginIfNeeded() {
-    $("login-view").classList.toggle("hidden", isConnected() || Boolean(state.pendingCode));
+    $("login-view").classList.toggle("hidden", isConnected());
     $("app-view").classList.toggle("hidden", !isConnected() || (Boolean(state.pendingCode) && !state.tenants.length));
     $("approval-view").classList.toggle("hidden", !state.pendingCode);
     if (state.pendingCode) {
@@ -481,10 +562,11 @@
     renderContent();
   }
 
-  async function connect() {
-    state.token = $("admin-token").value.trim();
+  async function connect(explicitToken) {
+    const token = explicitToken !== undefined ? String(explicitToken || "").trim() : $("admin-token").value.trim();
+    state.token = token;
     sessionStorage.setItem("fencepost_admin_token", state.token);
-    if (!state.token) { flash("Enter an admin token", "error"); return; }
+    if (!state.token) { flash("Enter an admin token or sign in with Firebase", "error"); return; }
     try {
       await refreshTenants();
       if (state.tenant) await loadTenantData();
@@ -497,10 +579,15 @@
   }
 
   function wire() {
-    $("save-token").addEventListener("click", connect);
+    $("save-token").addEventListener("click", () => connect());
     $("admin-token").addEventListener("keydown", (ev) => { if (ev.key === "Enter") connect(); });
+    const fbBtn = $("firebase-login");
+    if (fbBtn) fbBtn.addEventListener("click", signInWithFirebasePopup);
     $("approve-device").addEventListener("click", approvePendingDevice);
-    $("disconnect").addEventListener("click", () => {
+    $("disconnect").addEventListener("click", async () => {
+      if (state.firebaseAuth) {
+        try { await state.firebaseAuth.signOut(); } catch (_) { /* ignore */ }
+      }
       state.token = "";
       sessionStorage.removeItem("fencepost_admin_token");
       state.tenants = [];

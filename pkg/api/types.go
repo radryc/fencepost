@@ -406,6 +406,8 @@ type WellKnown struct {
 	HeartbeatIntervalSeconds int      `json:"heartbeatIntervalSeconds"`
 	DefaultMaxEndpoints      int      `json:"defaultMaxEndpoints"`
 	MagicDNSIP               string   `json:"magicDnsIp,omitempty"`
+	TransparencyKey          string   `json:"transparencyKey,omitempty"`
+	TransparencyURL          string   `json:"transparencyUrl,omitempty"`
 }
 
 // Health is returned by /healthz.

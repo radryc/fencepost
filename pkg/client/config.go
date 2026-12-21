@@ -33,6 +33,7 @@ type Config struct {
 	LastETag                 string    `yaml:"lastEtag,omitempty"`
 	LastSync                 time.Time `yaml:"lastSync,omitempty"`
 	ActiveCluster            string    `yaml:"activeCluster,omitempty"`
+	TransparencyKey          string    `yaml:"transparencyKey,omitempty"`
 	Enrolled                 bool      `yaml:"enrolled,omitempty"`
 }
 

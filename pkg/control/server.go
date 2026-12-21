@@ -18,6 +18,7 @@ import (
 	"github.com/radryc/fencepost/pkg/api"
 	"github.com/radryc/fencepost/pkg/auth"
 	"github.com/radryc/fencepost/pkg/store"
+	"github.com/radryc/fencepost/pkg/transparency"
 )
 
 const (
@@ -36,9 +37,13 @@ type Server struct {
 	punchMu sync.Mutex
 	punch   map[string][]time.Time
 
-	oidcVerifier    *oidc.IDTokenVerifier
-	oidcProviderErr error
-	platformAdmins  map[string]bool
+	oidcVerifier     *oidc.IDTokenVerifier
+	oidcProviderErr  error
+	firebaseVerifier *oidc.IDTokenVerifier
+	firebaseErr      error
+	transparency     *transparency.Log
+	transparencyErr  error
+	platformAdmins   map[string]bool
 }
 
 // NewServer wires all control-plane routes onto st.
@@ -68,6 +73,25 @@ func NewServer(cfg Config, st store.Store) *Server {
 			s.oidcVerifier = provider.Verifier(&oidc.Config{ClientID: cfg.OIDCAudience})
 		}
 	}
+	if cfg.AuthMode == "firebase" {
+		jwksURL := strings.TrimSpace(cfg.FirebaseJWKSURL)
+		if jwksURL == "" {
+			jwksURL = defaultFirebaseJWKSURL
+		}
+		issuer := "https://securetoken.google.com/" + strings.TrimSpace(cfg.GCPProject)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		keys := oidc.NewRemoteKeySet(ctx, jwksURL)
+		cancel()
+		s.firebaseVerifier = oidc.NewVerifier(issuer, keys, &oidc.Config{ClientID: strings.TrimSpace(cfg.GCPProject)})
+	}
+	if cfg.TransparencyKeyFile != "" {
+		tlog, err := transparency.NewLog(cfg.TransparencyKeyFile, cfg.TransparencyLogFile)
+		if err != nil {
+			s.transparencyErr = err
+		} else {
+			s.transparency = tlog
+		}
+	}
 	s.routes()
 	return s
 }
@@ -82,6 +106,8 @@ func (s *Server) SetLogger(l *slog.Logger) {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /.well-known/fencepost", s.handleWellKnown)
+	s.mux.HandleFunc("GET /v1/transparency/key", s.handleTransparencyKey)
+	s.mux.HandleFunc("GET /v1/transparency/log", s.handleTransparencyLog)
 
 	// Browser-assisted device login flow.
 	s.mux.HandleFunc("POST /v1/auth/device/start", s.handleDeviceStart)
@@ -270,28 +296,50 @@ func (s *Server) authenticateUser(r *http.Request) (*authIdentity, error) {
 	if s.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AdminToken)) == 1 {
 		return &authIdentity{Subject: "platform_admin", Email: "platform_admin", PlatformAdmin: true}, nil
 	}
-	if s.cfg.AuthMode == "oidc" {
-		if s.oidcVerifier == nil {
-			if s.oidcProviderErr != nil {
-				return nil, api.NewError(http.StatusServiceUnavailable, "oidc_unavailable", "OIDC provider initialization failed: %v", s.oidcProviderErr)
-			}
-			return nil, api.ErrUnauthorized("invalid_token", "OIDC verifier is not configured")
+	switch s.cfg.AuthMode {
+	case "oidc", "firebase":
+		verifier := s.oidcVerifier
+		providerErr := s.oidcProviderErr
+		providerName := "OIDC"
+		if s.cfg.AuthMode == "firebase" {
+			verifier = s.firebaseVerifier
+			providerErr = s.firebaseErr
+			providerName = "Firebase"
 		}
-		idToken, err := s.oidcVerifier.Verify(r.Context(), tok)
+		if verifier == nil {
+			if providerErr != nil {
+				return nil, api.NewError(http.StatusServiceUnavailable, "oidc_unavailable", "%s provider initialization failed: %v", providerName, providerErr)
+			}
+			return nil, api.ErrUnauthorized("invalid_token", "%s verifier is not configured", providerName)
+		}
+		idToken, err := verifier.Verify(r.Context(), tok)
 		if err != nil {
-			return nil, api.ErrUnauthorized("invalid_token", "OIDC token verification failed: %v", err)
+			return nil, api.ErrUnauthorized("invalid_token", "%s token verification failed: %v", providerName, err)
 		}
 		var claims struct {
 			Email             string `json:"email"`
+			Name              string `json:"name"`
 			PreferredUsername string `json:"preferred_username"`
+			UserID            string `json:"user_id"`
 		}
 		if err := idToken.Claims(&claims); err != nil {
-			return nil, api.ErrUnauthorized("invalid_token", "could not decode OIDC claims")
+			return nil, api.ErrUnauthorized("invalid_token", "could not decode %s claims", providerName)
+		}
+		subject := strings.TrimSpace(idToken.Subject)
+		if subject == "" {
+			subject = strings.TrimSpace(claims.UserID)
+		}
+		preferred := strings.TrimSpace(claims.PreferredUsername)
+		if preferred == "" {
+			preferred = strings.TrimSpace(claims.Name)
+		}
+		if preferred == "" && s.cfg.AuthMode == "firebase" {
+			preferred = strings.TrimSpace(claims.Email)
 		}
 		ident := &authIdentity{
-			Subject:           strings.TrimSpace(idToken.Subject),
+			Subject:           subject,
 			Email:             strings.ToLower(strings.TrimSpace(claims.Email)),
-			PreferredUsername: strings.ToLower(strings.TrimSpace(claims.PreferredUsername)),
+			PreferredUsername: strings.ToLower(preferred),
 		}
 		for _, cand := range ident.candidates() {
 			if s.platformAdmins[cand] {
@@ -305,7 +353,7 @@ func (s *Server) authenticateUser(r *http.Request) (*authIdentity, error) {
 }
 
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
-	if s.cfg.AdminToken == "" && s.cfg.AuthMode != "oidc" {
+	if s.cfg.AdminToken == "" && s.cfg.AuthMode != "oidc" && s.cfg.AuthMode != "firebase" {
 		writeError(w, api.ErrForbidden("admin_api_disabled", "admin API is disabled; set --admin-token or FENCEPOST_ADMIN_TOKEN at startup"))
 		return false
 	}
@@ -333,7 +381,7 @@ func (s *Server) requireTenantRole(w http.ResponseWriter, r *http.Request, tenan
 	if ident.PlatformAdmin {
 		return ident, true
 	}
-	if s.cfg.AuthMode != "oidc" {
+	if s.cfg.AuthMode != "oidc" && s.cfg.AuthMode != "firebase" {
 		writeError(w, api.ErrForbidden("tenant_role_required", "tenant role is required"))
 		return nil, false
 	}

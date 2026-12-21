@@ -22,6 +22,7 @@ import (
 	"github.com/radryc/fencepost/pkg/keys"
 	"github.com/radryc/fencepost/pkg/policy"
 	"github.com/radryc/fencepost/pkg/store"
+	"github.com/radryc/fencepost/pkg/transparency"
 	"github.com/radryc/fencepost/pkg/version"
 )
 
@@ -348,7 +349,7 @@ func (s *Server) handleWellKnown(w http.ResponseWriter, r *http.Request) {
 			consoleURL = apiURL
 		}
 	}
-	writeJSON(w, http.StatusOK, api.WellKnown{
+	wk := api.WellKnown{
 		Version:                  api.APIVersion,
 		APIURL:                   apiURL,
 		ConsoleURL:               consoleURL,
@@ -359,7 +360,12 @@ func (s *Server) handleWellKnown(w http.ResponseWriter, r *http.Request) {
 		HeartbeatIntervalSeconds: int(s.cfg.HeartbeatInterval / time.Second),
 		DefaultMaxEndpoints:      s.cfg.DefaultMaxEndpoints,
 		MagicDNSIP:               s.cfg.DefaultMagicDNSIP,
-	})
+	}
+	if s.transparency != nil {
+		wk.TransparencyKey = s.transparency.PublicKey()
+		wk.TransparencyURL = apiURL + "/v1/transparency/log"
+	}
+	writeJSON(w, http.StatusOK, wk)
 }
 
 func (s *Server) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
@@ -694,9 +700,13 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	revokedNode, _ := s.store.GetNode(r.Context(), tenantID, nodeID)
 	if _, _, err := s.store.DeleteNode(r.Context(), tenantID, nodeID); err != nil {
 		s.writeLogged(w, err)
 		return
+	}
+	if revokedNode != nil {
+		s.recordTransparency(transparencyEntry(transparency.ActionRevoke, tenantID, revokedNode.NetworkID, revokedNode))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1194,6 +1204,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.writeLogged(w, err)
 		return
 	}
+	action := transparency.ActionRegister
+	if !res.Created {
+		action = "update"
+	}
+	s.recordTransparency(transparencyEntry(action, res.Tenant.ID, res.Network.ID, res.Node))
 	status := http.StatusOK
 	if res.Created {
 		status = http.StatusCreated

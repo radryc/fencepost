@@ -56,6 +56,15 @@ func main() {
 		st = mf
 		closer = mf.Close
 		defer closer()
+	case "firestore":
+		fsStore, err := store.NewFirestore(cfg.GCPProject)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fencepost-control: open firestore store:", err)
+			os.Exit(1)
+		}
+		st = fsStore
+		closer = fsStore.Close
+		defer closer()
 	case "memory":
 		st = store.NewMemory()
 	default:
@@ -83,6 +92,8 @@ func main() {
 		storeLabel = "sqlite:" + cfg.SQLitePath
 	case "monofs":
 		storeLabel = "monofs:" + cfg.MonoFSPath
+	case "firestore":
+		storeLabel = "firestore:" + cfg.GCPProject
 	}
 	logger.Info("fencepost-control starting",
 		"version", version.Version,

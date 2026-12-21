@@ -24,8 +24,11 @@
     <div id="message" class="message hidden" role="status"></div>
     <section id="login-view" class="card">
       <h1>Connect to Fencepost</h1>
-      <p>Enter the platform admin token configured on <code>fencepost-control</code>. Browser OIDC login is planned; this console works with the self-hosted admin token today.</p>
-      <p class="muted">Runtime configuration is loaded from <code>/config.json</code> (API URL and auth mode).</p>
+      <p id="login-help">Enter the platform admin token configured on <code>fencepost-control</code>, or sign in with the browser identity provider configured in <code>/config.json</code>.</p>
+      <div class="form-row">
+        <button id="firebase-login" type="button" class="hidden">Sign in with Firebase</button>
+      </div>
+      <p class="muted">Runtime configuration is loaded from <code>/config.json</code> (API URL, auth mode, and optional Firebase web config).</p>
     </section>
 
     <section id="approval-view" class="card hidden">
