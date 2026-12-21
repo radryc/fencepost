@@ -690,7 +690,34 @@ func (d *Daemon) publishEndpoints(ctx context.Context, cl *client.Client, cfg *c
 	d.mu.Lock()
 	d.lastPublishedEndpoints = append([]string(nil), eps...)
 	d.mu.Unlock()
+	d.schedulePeerReprobes(mesh)
 	return nil
+}
+
+// schedulePeerReprobes asynchronously re-probes known peers after our
+// advertised endpoints change (for example when the host roams between
+// networks) so WireGuard and path state converge immediately.
+func (d *Daemon) schedulePeerReprobes(mesh *wgengine.MagicSock) {
+	nm := d.getNetmap()
+	if nm == nil || len(nm.Peers) == 0 || mesh == nil {
+		return
+	}
+	bg := d.backgroundContext()
+	for _, peer := range nm.Peers {
+		if _, ok := mesh.Peer(peer.ID); !ok {
+			continue
+		}
+		go func(peerID string) {
+			cctx, cancel := context.WithTimeout(bg, maxDaemonDuration(2*time.Second, 2*d.opts.DiscoProbeTimeout))
+			defer cancel()
+			state, err := mesh.ProbePeer(cctx, peerID, nil, d.opts.DiscoProbeTimeout)
+			if err != nil {
+				d.log.Debug("post-roam peer probe failed", "peer", peerID, "error", err)
+				return
+			}
+			d.updateEnginePeerEndpoint(peerID, state.Endpoint)
+		}(peer.ID)
+	}
 }
 
 func (d *Daemon) publishCurrentEndpoints(ctx context.Context) error {

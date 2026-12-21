@@ -39,16 +39,17 @@ const (
 
 // Config configures a MagicSock.
 type Config struct {
-	NodeID           string
-	DiscoKey         *ecdh.PrivateKey
-	ListenAddr       string // UDP listen address, e.g. ":41820" or "127.0.0.1:0"
-	STUNServers      []string
-	RefreshInterval  time.Duration
-	DebounceInterval time.Duration
-	ProbeTimeout     time.Duration
-	Logger           *slog.Logger
-	Now              func() time.Time
-	OnUpdate         func() // called after the published endpoint list changes
+	NodeID             string
+	DiscoKey           *ecdh.PrivateKey
+	ListenAddr         string // UDP listen address, e.g. ":41820" or "127.0.0.1:0"
+	STUNServers        []string
+	RefreshInterval    time.Duration
+	LocalCheckInterval time.Duration
+	DebounceInterval   time.Duration
+	ProbeTimeout       time.Duration
+	Logger             *slog.Logger
+	Now                func() time.Time
+	OnUpdate           func() // called after the published endpoint list changes
 }
 
 // PeerInfo is the netmap-derived data needed to probe a peer.
@@ -159,6 +160,9 @@ func New(cfg Config) (*MagicSock, error) {
 	if cfg.RefreshInterval <= 0 {
 		cfg.RefreshInterval = 5 * time.Minute
 	}
+	if cfg.LocalCheckInterval <= 0 {
+		cfg.LocalCheckInterval = 15 * time.Second
+	}
 	if cfg.DebounceInterval < 0 {
 		cfg.DebounceInterval = 0
 	}
@@ -210,7 +214,7 @@ func (m *MagicSock) Start(ctx context.Context) error {
 	// Initial discovery runs synchronously so endpoints are available before
 	// the first control-plane endpoint publish.
 	discCtx, discCancel := context.WithTimeout(runCtx, maxDuration(2*m.cfg.ProbeTimeout, 2*time.Second))
-	_, _, _ = m.discoverAndApply(discCtx, true)
+	_, _, _ = m.discoverAndApply(discCtx, true, false)
 	discCancel()
 	if runCtx.Err() != nil {
 		m.Close()
@@ -454,31 +458,44 @@ func (m *MagicSock) UpdateNetmap(nm *api.Netmap) {
 // RefreshEndpoints re-runs LAN enumeration and STUN discovery, immediately
 // notifying endpoint subscribers when the candidate list changes.
 func (m *MagicSock) RefreshEndpoints(ctx context.Context) ([]string, netip.AddrPort, error) {
-	return m.discoverAndApply(ctx, true)
+	return m.discoverAndApply(ctx, true, false)
 }
 
 func (m *MagicSock) refreshLoop(ctx context.Context) {
 	defer m.wg.Done()
-	timer := time.NewTimer(m.cfg.RefreshInterval)
-	defer timer.Stop()
+	checkEvery := m.cfg.LocalCheckInterval
+	if checkEvery > m.cfg.RefreshInterval {
+		checkEvery = m.cfg.RefreshInterval
+	}
+	if checkEvery <= 0 {
+		checkEvery = 15 * time.Second
+	}
+	ticker := time.NewTicker(checkEvery)
+	defer ticker.Stop()
+	lastFull := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
+		case <-ticker.C:
+			full := time.Since(lastFull) >= m.cfg.RefreshInterval
 			discCtx, cancel := context.WithTimeout(ctx, maxDuration(2*m.cfg.ProbeTimeout, 2*time.Second))
-			_, _, _ = m.discoverAndApply(discCtx, false)
+			// On local-only checks, reuse the last STUN result and only
+			// re-enumerate local interfaces to detect roaming faster.
+			_, _, _ = m.discoverAndApply(discCtx, false, !full)
 			cancel()
-			timer.Reset(m.cfg.RefreshInterval)
+			if full {
+				lastFull = time.Now()
+			}
 		}
 	}
 }
 
-func (m *MagicSock) discoverAndApply(ctx context.Context, forceNotify bool) ([]string, netip.AddrPort, error) {
+func (m *MagicSock) discoverAndApply(ctx context.Context, forceNotify, skipSTUN bool) ([]string, netip.AddrPort, error) {
 	local := m.localEndpoints()
 	var reflexive netip.AddrPort
 	mapping := nat.MappingUnknown
-	if len(m.cfg.STUNServers) > 0 {
+	if len(m.cfg.STUNServers) > 0 && !skipSTUN {
 		type stunOutcome struct {
 			addr netip.AddrPort
 			err  error
