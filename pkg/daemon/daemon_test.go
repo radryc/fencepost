@@ -333,9 +333,22 @@ func TestDaemonSyncDNSAndRevocation(t *testing.T) {
 		t.Fatalf("ipc up = %+v", upResp)
 	}
 	downResp := ipcCall(t, sock, api.IPCCommandDown)
-	if downResp.OK || downResp.Error == "" {
+	if !downResp.OK || downResp.Status == nil || downResp.Status.Connected || downResp.Status.MeshRunning || downResp.Status.DataPlaneActive {
 		t.Fatalf("ipc down = %+v", downResp)
 	}
+	// Sync while suspended is rejected rather than silently reconnecting.
+	if syncDown := ipcCall(t, sock, api.IPCCommandSync); syncDown.OK || !strings.Contains(syncDown.Error, "VPN is down") {
+		t.Fatalf("sync while down = %+v", syncDown)
+	}
+	// Up reconnects the daemon and restores control-plane/MagicDNS state.
+	upAgain := ipcCall(t, sock, api.IPCCommandUp)
+	if !upAgain.OK || upAgain.Status == nil || !upAgain.Status.Connected {
+		t.Fatalf("ipc up after down = %+v status=%+v", upAgain, upAgain.Status)
+	}
+	waitFor(t, "DNS restored after reconnect", func() bool {
+		rcode, ips := queryDNS(t, upAgain.Status.DNSListenAddr, "beta.fp.internal.")
+		return rcode == dnsmessage.RCodeSuccess && len(ips) == 1 && ips[0] == "100.120.0.2"
+	})
 
 	// Revoking the node is surfaced by the daemon and clears MagicDNS.
 	if err := admin.DeleteNode(ctx, "acme", nodeA.id.NodeID); err != nil {

@@ -24,8 +24,9 @@ import (
 	"github.com/radryc/fencepost/pkg/wgengine"
 )
 
-// DataPlaneInactive is reported until the TUN/WireGuard data plane lands.
-const DataPlaneInactive = "inactive (TUN/WireGuard data plane is not implemented in this build)"
+// DataPlaneInactive is reported when the WireGuard/TUN data plane is not
+// currently running.
+const DataPlaneInactive = "inactive (VPN tunnel is down; run `fencepost up` or enroll with `fencepost join`)"
 
 // Options configures a Daemon instance.
 type Options struct {
@@ -64,6 +65,7 @@ type Daemon struct {
 	eventSeq uint64
 
 	bgCtx                  context.Context
+	suspended              bool
 	netmap                 *api.Netmap
 	fastPollUntil          time.Time
 	lastPublishedEndpoints []string
@@ -304,10 +306,11 @@ func (d *Daemon) waitInterval() time.Duration {
 	d.mu.RLock()
 	enrolled := d.status.Enrolled
 	revoked := d.status.Revoked
+	suspended := d.suspended
 	hbSec := d.status.HeartbeatIntervalSeconds
 	fast := d.now().Before(d.fastPollUntil)
 	d.mu.RUnlock()
-	if !enrolled || revoked {
+	if !enrolled || revoked || suspended {
 		return d.opts.PollInterval
 	}
 	if fast {
@@ -847,23 +850,44 @@ func (d *Daemon) handleIPC(ctx context.Context, req api.IPCRequest) api.IPCRespo
 	case api.IPCCommandStatus, "version":
 		st := d.Status()
 		return api.IPCResponse{OK: true, Status: &st}
-	case api.IPCCommandSync, api.IPCCommandUp:
-		if cur := d.Status(); !cur.Enrolled {
+	case api.IPCCommandSync:
+		cur := d.Status()
+		if !cur.Enrolled {
 			return api.IPCResponse{OK: false, Error: "not enrolled yet: run `fencepost join <invite-link>` or `fencepost up --auth-key-file <path>` first", Status: &cur}
+		}
+		d.mu.RLock()
+		suspended := d.suspended
+		d.mu.RUnlock()
+		if suspended {
+			return api.IPCResponse{OK: false, Error: "VPN is down; run `fencepost up` to reconnect", Status: &cur}
 		}
 		err := d.refresh(ctx, true)
 		st := d.Status()
 		if err != nil {
 			return api.IPCResponse{OK: false, Error: d.formatError(err), Status: &st}
 		}
-		msg := "netmap refreshed"
-		if req.Command == api.IPCCommandUp {
-			msg = "mesh metadata refreshed; " + DataPlaneInactive
+		return api.IPCResponse{OK: true, Message: "netmap refreshed", Status: &st}
+	case api.IPCCommandUp:
+		cur := d.Status()
+		if !cur.Enrolled {
+			return api.IPCResponse{OK: false, Error: "not enrolled yet: run `fencepost join <invite-link>` or `fencepost up --auth-key-file <path>` first", Status: &cur}
 		}
-		return api.IPCResponse{OK: true, Message: msg, Status: &st}
-	case api.IPCCommandDown:
+		d.mu.Lock()
+		d.suspended = false
+		d.mu.Unlock()
+		err := d.refresh(ctx, true)
 		st := d.Status()
-		return api.IPCResponse{OK: false, Error: "data plane is not implemented in this build; nothing to disconnect", Status: &st}
+		if err != nil {
+			return api.IPCResponse{OK: false, Error: d.formatError(err), Status: &st}
+		}
+		if !st.Enrolled {
+			return api.IPCResponse{OK: false, Error: "not enrolled yet: run `fencepost join <invite-link>` first", Status: &st}
+		}
+		return api.IPCResponse{OK: true, Message: "mesh metadata refreshed; " + st.DataPlane, Status: &st}
+	case api.IPCCommandDown:
+		d.disconnect(d.now().UTC())
+		st := d.Status()
+		return api.IPCResponse{OK: true, Message: "VPN disconnected; tunnel and mesh socket stopped", Status: &st}
 	default:
 		return api.IPCResponse{OK: false, Error: fmt.Sprintf("unknown ipc command %q", req.Command)}
 	}
@@ -878,6 +902,25 @@ func (d *Daemon) formatError(err error) string {
 		return apiErr.Message
 	}
 	return err.Error()
+}
+
+// disconnect stops the WireGuard data plane and MagicSock discovery while
+// keeping the daemon process and IPC endpoint running in a suspended state.
+func (d *Daemon) disconnect(now time.Time) {
+	d.mu.Lock()
+	wasConnected := d.status.Connected
+	wasSuspended := d.suspended
+	d.suspended = true
+	d.fastPollUntil = time.Time{}
+	d.lastPublishedEndpoints = nil
+	d.status.Connected = false
+	d.status.PendingPunches = 0
+	if wasConnected && !wasSuspended {
+		d.appendEventLocked(now, api.DaemonEventDisconnected, api.EventSeverityInfo, "VPN disconnected", "status")
+	}
+	d.mu.Unlock()
+	d.closeDataPlane()
+	d.closeMesh()
 }
 
 // refresh performs one heartbeat and, when needed or forced, a netmap pull.
@@ -896,6 +939,13 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 	}
 	if cfg == nil || !cfg.Enrolled || cfg.ControlURL == "" || cfg.TenantID == "" || cfg.NodeID == "" {
 		d.setUnenrolled()
+		return nil
+	}
+	d.mu.RLock()
+	suspended := d.suspended
+	d.mu.RUnlock()
+	if suspended {
+		d.applyConfig(cfg)
 		return nil
 	}
 	d.applyConfig(cfg)
@@ -1229,6 +1279,7 @@ func (d *Daemon) setUnenrolled() {
 	d.status.KeyRejected = false
 	d.status.CacheExpired = false
 	d.status.MaxOfflineCacheHours = 0
+	d.suspended = false
 	d.status.ControlURL = ""
 	d.status.TenantID = ""
 	d.status.NetworkID = ""

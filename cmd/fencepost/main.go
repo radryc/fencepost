@@ -16,11 +16,12 @@ const usageText = `fencepost — plug-and-play P2P mesh VPN & MagicDNS
 Usage:
   fencepost join <invite-link>       Enroll this device from a fencepost:// invite
   fencepost up [flags]               Connect / refresh enrollment (prompts for server domain on first run)
-  fencepost status [--json]          Show enrollment, cached peers, and data-plane state
-  fencepost sync                     Refresh the cached netmap now
+  fencepost status [--json]          Show daemon status, peers, paths, endpoints, and data-plane state
+  fencepost sync                     Refresh the cached netmap now (via fencepostd when running)
+  fencepost ping <node|ip>           Send an authenticated Disco ping and initiate punch on failure
   fencepost doctor                   Plain-English health check with fix hints
   fencepost logout                   Revoke this node and delete local keys
-  fencepost down                     Disconnect / revert tunnel state
+  fencepost down                     Disconnect the VPN tunnel / stop mesh socket via fencepostd
   fencepost version                  Show version and platform
 
 Operator commands (platform admin token via --admin-token or FENCEPOST_ADMIN_TOKEN):
@@ -41,8 +42,8 @@ fencepost up flags:
   --advertise-tags tag:a,tag:b                Request ACL tags (validated by auth key/policy)
   --state-dir <dir>                           Override state directory (default /var/lib/fencepost as root)
 
-All commands accept --state-dir. Planned for upcoming milestones: fencepostd TUN/WireGuard
-data plane, netcheck, ping, strata, lb, and browser device login.
+Everyday commands accept --state-dir and --ipc-socket (or FENCEPOST_IPC_SOCKET) and talk to
+fencepostd when it is running, falling back to local state where possible.
 `
 
 type silentExit int
@@ -82,6 +83,8 @@ func run(args []string) error {
 		return cmdStatus(args[1:])
 	case "sync":
 		return cmdSync(args[1:])
+	case "ping":
+		return cmdPing(args[1:])
 	case "doctor":
 		return cmdDoctor(args[1:])
 	case "logout":

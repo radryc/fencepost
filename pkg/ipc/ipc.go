@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/radryc/fencepost/pkg/api"
@@ -24,6 +25,13 @@ const (
 	maxResponseBytes = 1 << 20
 	connTimeout      = 10 * time.Second
 )
+
+func DefaultSocketPath() string {
+	if v := strings.TrimSpace(os.Getenv("FENCEPOST_IPC_SOCKET")); v != "" {
+		return v
+	}
+	return DefaultUnixSocket
+}
 
 // Handler answers a single IPC request.
 type Handler func(ctx context.Context, req api.IPCRequest) api.IPCResponse

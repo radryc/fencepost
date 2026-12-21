@@ -153,6 +153,16 @@ func TestDaemonMeshPingAndPunchInitiation(t *testing.T) {
 		t.Fatalf("expected fast polling after punch initiation: %+v", ghostResp.Status)
 	}
 
+	// down suspends the daemon (no mesh, no heartbeat) and up reconnects it.
+	downResp := ipcCall(t, sockA, api.IPCCommandDown)
+	if !downResp.OK || downResp.Status == nil || downResp.Status.Connected || downResp.Status.MeshRunning || downResp.Status.DiscoListenAddr != "" {
+		t.Fatalf("mesh down = %+v status=%+v", downResp, downResp.Status)
+	}
+	upResp := ipcCall(t, sockA, api.IPCCommandUp)
+	if !upResp.OK || upResp.Status == nil || !upResp.Status.Connected || !upResp.Status.MeshRunning || upResp.Status.DiscoListenAddr == "" {
+		t.Fatalf("mesh up = %+v status=%+v", upResp, upResp.Status)
+	}
+
 	if err := stopA(); err != nil {
 		t.Fatalf("stop A: %v", err)
 	}

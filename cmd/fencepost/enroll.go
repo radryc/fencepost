@@ -20,7 +20,7 @@ import (
 	"github.com/radryc/fencepost/pkg/version"
 )
 
-const dataPlaneStatus = "inactive (fencepostd TUN/WireGuard tunnel is not implemented in this build)"
+const dataPlaneStatus = "inactive (fencepostd is not running; start fencepostd with a TUN device to connect)"
 
 func loadConfigOrEmpty(path string) (*client.Config, error) {
 	cfg, err := client.LoadConfig(path)
@@ -194,6 +194,7 @@ func cmdJoin(args []string) error {
 	fs := newFlagSet("join")
 	stateDir := fs.String("state-dir", "", "state directory")
 	hostname := fs.String("hostname", "", "override MagicDNS hostname")
+	ipcSocket := fs.String("ipc-socket", "", "fencepostd IPC socket path")
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -258,6 +259,9 @@ func cmdJoin(args []string) error {
 		fmt.Fprintf(os.Stderr, "warning: enrolled, but netmap pull failed: %s\n", formatError(mapErr))
 	}
 	printSummary("Enrolled", cfg, peerCount(nm), mapErr == nil)
+	if resp, ok := daemonCall(*ipcSocket, api.IPCRequest{Command: api.IPCCommandUp}, 10*time.Second); ok && resp != nil && resp.OK {
+		fmt.Println("  Daemon:     refreshed via fencepostd")
+	}
 	return nil
 }
 
@@ -276,6 +280,7 @@ func cmdUp(args []string) error {
 	tagsFlag := fs.String("advertise-tags", "", "comma-separated ACL tags to request")
 	authKeyFlag := fs.String("auth-key", "", "non-interactive enrollment key")
 	authKeyFile := fs.String("auth-key-file", "", "file containing an enrollment key")
+	ipcSocket := fs.String("ipc-socket", "", "fencepostd IPC socket path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -286,6 +291,30 @@ func cmdUp(args []string) error {
 	cfg, err := loadConfigOrEmpty(paths.ConfigPath)
 	if err != nil {
 		return err
+	}
+	sock := ipcSocketFor(*ipcSocket)
+
+	// When already enrolled and no registration-affecting flags are supplied,
+	// prefer the daemon lifecycle (reconnects a suspended fencepostd and
+	// refreshes endpoints/heartbeat immediately).
+	useDaemonLifecycle := cfg.Enrolled &&
+		!flagWasSet(fs, "control-url") &&
+		!flagWasSet(fs, "auth-key") &&
+		!flagWasSet(fs, "auth-key-file") &&
+		strings.TrimSpace(*hostnameFlag) == "" &&
+		strings.TrimSpace(*tagsFlag) == ""
+	if useDaemonLifecycle {
+		if resp, ok := daemonCall(sock, api.IPCRequest{Command: api.IPCCommandUp}, 20*time.Second); ok && resp != nil {
+			if !resp.OK {
+				return errors.New(resp.Error)
+			}
+			if resp.Status != nil {
+				printDaemonStatus(resp.Status, false)
+				return nil
+			}
+			fmt.Println(resp.Message)
+			return nil
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -413,17 +442,32 @@ func cmdUp(args []string) error {
 		verb = "Enrolled"
 	}
 	printSummary(verb, cfg, peers, synced)
+	if resp, ok := daemonCall(sock, api.IPCRequest{Command: api.IPCCommandUp}, 10*time.Second); ok && resp != nil && resp.OK {
+		fmt.Println("  Daemon:     refreshed via fencepostd")
+	}
 	return nil
 }
 
 func cmdSync(args []string) error {
 	fs := newFlagSet("sync")
 	stateDir := fs.String("state-dir", "", "state directory")
+	ipcSocket := fs.String("ipc-socket", "", "fencepostd IPC socket path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: fencepost sync [--state-dir <dir>]")
+		return errors.New("usage: fencepost sync [--state-dir <dir>] [--ipc-socket <path>]")
+	}
+	if resp, ok := daemonCall(*ipcSocket, api.IPCRequest{Command: api.IPCCommandSync}, 25*time.Second); ok && resp != nil {
+		if !resp.OK {
+			return errors.New(resp.Error)
+		}
+		if resp.Status != nil {
+			fmt.Printf("Netmap refreshed via fencepostd (etag %s, %d peer(s)).\n", resp.Status.ETag, resp.Status.Peers)
+			return nil
+		}
+		fmt.Println(resp.Message)
+		return nil
 	}
 	paths := client.Paths(client.ResolveStateDir(*stateDir))
 	cfg, err := client.LoadConfig(paths.ConfigPath)
@@ -483,11 +527,17 @@ func cmdStatus(args []string) error {
 	fs := newFlagSet("status")
 	stateDir := fs.String("state-dir", "", "state directory")
 	asJSON := fs.Bool("json", false, "print JSON")
-	if err := fs.Parse(args); err != nil {
+	ipcSocket := fs.String("ipc-socket", "", "fencepostd IPC socket path")
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
 		return err
 	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: fencepost status [--json] [--state-dir <dir>]")
+	if len(pos) != 0 {
+		return errors.New("usage: fencepost status [--json] [--state-dir <dir>] [--ipc-socket <path>]")
+	}
+	if st := tryDaemonStatus(*ipcSocket); st != nil {
+		printDaemonStatus(st, *asJSON)
+		return nil
 	}
 	paths := client.Paths(client.ResolveStateDir(*stateDir))
 	cfg, err := loadConfigOrEmpty(paths.ConfigPath)
@@ -599,12 +649,15 @@ type doctorCheck struct {
 func cmdDoctor(args []string) error {
 	fs := newFlagSet("doctor")
 	stateDir := fs.String("state-dir", "", "state directory")
-	if err := fs.Parse(args); err != nil {
+	ipcSocket := fs.String("ipc-socket", "", "fencepostd IPC socket path")
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
 		return err
 	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: fencepost doctor [--state-dir <dir>]")
+	if len(pos) != 0 {
+		return errors.New("usage: fencepost doctor [--state-dir <dir>] [--ipc-socket <path>]")
 	}
+	daemonStatus := tryDaemonStatus(*ipcSocket)
 	paths := client.Paths(client.ResolveStateDir(*stateDir))
 	var checks []doctorCheck
 	add := func(status, name, detail, fix string) {
@@ -720,8 +773,58 @@ func cmdDoctor(args []string) error {
 		}
 	}
 
-	// 6. Data plane availability.
-	add("WARN", "Data plane", "no active tunnel: fencepostd TUN/WireGuard daemon is not part of this build yet", "packet forwarding over the VPN will become available with fencepostd in the next milestone")
+	// 6. Daemon, data plane, and MagicDNS.
+	if daemonStatus == nil {
+		add("WARN", "Daemon", "fencepostd is not running (local state only)", "start fencepostd (or the packaged fencepost service) to connect the VPN and serve MagicDNS")
+		add("WARN", "Data plane", "inactive because fencepostd is not running", "start fencepostd with a TUN device (--tun fp0) and CAP_NET_ADMIN/root")
+		add("WARN", "MagicDNS", "inactive because fencepostd is not running", "start fencepostd with --dns-listen 100.120.0.53:53")
+	} else {
+		switch {
+		case daemonStatus.Revoked || daemonStatus.KeyRejected:
+			detail := "node is revoked or its key was rejected"
+			if daemonStatus.LastError != "" {
+				detail += ": " + daemonStatus.LastError
+			}
+			add("FAIL", "Daemon", detail, "run `fencepost join <invite-link>` to re-enroll this device")
+		case daemonStatus.Connected:
+			hb := "not yet"
+			if daemonStatus.LastHeartbeat != nil {
+				hb = formatAge(time.Since(*daemonStatus.LastHeartbeat))
+			}
+			add("PASS", "Daemon", fmt.Sprintf("fencepostd running and connected (last heartbeat %s)", hb), "")
+		default:
+			detail := "fencepostd running but disconnected"
+			if daemonStatus.LastError != "" {
+				detail += ": " + daemonStatus.LastError
+			}
+			add("WARN", "Daemon", detail, "check connectivity to the control plane and run `fencepost up`")
+		}
+
+		if daemonStatus.OSConfigError != "" {
+			add("FAIL", "Routes", daemonStatus.OSConfigError, "run fencepostd as root/with CAP_NET_ADMIN and verify uplink/netlink configuration")
+		}
+		if daemonStatus.DataPlaneActive {
+			detail := fmt.Sprintf("TUN %s up, %d WireGuard peer(s)", daemonStatus.TUNInterface, daemonStatus.DataPlanePeers)
+			if len(daemonStatus.Routes) > 0 {
+				detail += ", routes " + strings.Join(daemonStatus.Routes, ",")
+			}
+			if len(daemonStatus.ExcludedUplinks) > 0 {
+				detail += "; overlap-safe split routes for " + strings.Join(daemonStatus.ExcludedUplinks, ",")
+			}
+			add("PASS", "Data plane", detail, "")
+		} else if daemonStatus.DataPlaneLastError != "" {
+			add("FAIL", "Data plane", "unavailable: "+daemonStatus.DataPlaneLastError, "start fencepostd with root/CAP_NET_ADMIN and a working TUN device (--tun fp0)")
+		} else {
+			add("WARN", "Data plane", "disabled or not started: "+daemonStatus.DataPlane, "ensure fencepostd is enrolled and starts with --tun fp0 (not --tun off)")
+		}
+		if daemonStatus.DNSRunning {
+			add("PASS", "MagicDNS", fmt.Sprintf("listening on %s", daemonStatus.DNSListenAddr), "")
+		} else if daemonStatus.DNSLastError != "" {
+			add("WARN", "MagicDNS", "disabled: "+daemonStatus.DNSLastError, "ensure fencepostd can bind the MagicDNS address/port or adjust --dns-listen")
+		} else {
+			add("WARN", "MagicDNS", "disabled", "start fencepostd with --dns-listen 100.120.0.53:53")
+		}
+	}
 
 	fails, warns := 0, 0
 	for _, c := range checks {
@@ -822,9 +925,21 @@ func cmdLogout(args []string) error {
 func cmdDown(args []string) error {
 	fs := newFlagSet("down")
 	_ = fs.String("state-dir", "", "state directory")
-	if err := fs.Parse(args); err != nil {
+	ipcSocket := fs.String("ipc-socket", "", "fencepostd IPC socket path")
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
 		return err
 	}
-	fmt.Println("No active tunnel: fencepostd (TUN/WireGuard data plane) is not implemented in this build.")
+	if len(pos) != 0 {
+		return errors.New("usage: fencepost down [--state-dir <dir>] [--ipc-socket <path>]")
+	}
+	if resp, ok := daemonCall(*ipcSocket, api.IPCRequest{Command: api.IPCCommandDown}, 10*time.Second); ok && resp != nil {
+		if !resp.OK {
+			return errors.New(resp.Error)
+		}
+		fmt.Println(resp.Message)
+		return nil
+	}
+	fmt.Println("fencepostd is not running; no active VPN tunnel to disconnect.")
 	return nil
 }

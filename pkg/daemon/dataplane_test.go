@@ -140,6 +140,11 @@ func TestDaemonDataPlaneEngineWiring(t *testing.T) {
 		resp := tryIPCStatus(sockA)
 		return resp != nil && resp.OK && resp.Status != nil && resp.Status.Revoked && !resp.Status.Connected
 	})
+	// Down closes the WireGuard engine and MagicSock.
+	downResp := ipcCall(t, sockA, api.IPCCommandDown)
+	if !downResp.OK || downResp.Status == nil || downResp.Status.DataPlaneActive || downResp.Status.MeshRunning {
+		t.Fatalf("down after engine start = %+v status=%+v", downResp, downResp.Status)
+	}
 
 	// Closing the daemon must tear down the engine and MagicSock cleanly.
 	if err := stopA(); err != nil && !errors.Is(err, context.Canceled) {

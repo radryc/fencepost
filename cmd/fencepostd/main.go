@@ -67,7 +67,7 @@ func main() {
 	fs := flag.NewFlagSet("fencepostd", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	stateDir := fs.String("state-dir", "", "state directory (env FENCEPOST_STATE_DIR; default /var/lib/fencepost as root)")
-	ipcSocket := fs.String("ipc-socket", envOr("FENCEPOST_IPC_SOCKET", ipc.DefaultUnixSocket), "local IPC socket path (env FENCEPOST_IPC_SOCKET)")
+	ipcSocket := fs.String("ipc-socket", ipc.DefaultSocketPath(), "local IPC socket path (env FENCEPOST_IPC_SOCKET)")
 	dnsListen := fs.String("dns-listen", envOr("FENCEPOST_DNS_LISTEN", "100.120.0.53:53"), "MagicDNS listen address, or 'off' to disable (env FENCEPOST_DNS_LISTEN)")
 	discoListen := fs.String("disco-listen", envOr("FENCEPOST_DISCO_LISTEN", ":41820"), "UDP address for MagicSock/STUN/Disco, or 'off' to disable (env FENCEPOST_DISCO_LISTEN)")
 	stunList := fs.String("stun", envOr("FENCEPOST_STUN_SERVERS", "stun.cloudflare.com:3478,stun.l.google.com:19302"), "comma-separated STUN servers for reflexive discovery (env FENCEPOST_STUN_SERVERS)")
