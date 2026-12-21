@@ -1,6 +1,6 @@
 apiVersion: v2
 name: fencepost-connector
-description: Unprivileged Strata Kubernetes gateway for Fencepost P2P mesh, MagicDNS, and lb-edge port sync
+description: Unprivileged Strata Kubernetes gateway for Fencepost P2P mesh, MeshDNS, and lb-edge port sync
 type: application
 version: 0.1.0
 appVersion: "0.1.0-dev"

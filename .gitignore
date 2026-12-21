@@ -5,3 +5,9 @@ dist/
 /fencepost-tray
 /fencepost-connector
 *.exe
+android/local.properties
+android/.gradle/
+android/**/build/
+android/app/libs/*.aar
+android/.kotlin/
+android/app/libs/*.jar

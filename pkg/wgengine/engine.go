@@ -27,13 +27,14 @@ import (
 type EngineConfig struct {
 	NodeID        string
 	NodeKey       *ecdh.PrivateKey // WireGuard NodeKey private key
-	Magic         *MagicSock
+	MeshSock      *MeshSock
 	InterfaceName string       // default "fp0"
 	MTU           int          // default 1280
-	Tun           wgtun.Device // optional injected TUN (tests/embedding); created when nil
-	Logger        *slog.Logger
+	Tun            wgtun.Device // optional injected TUN (tests/embedding); created when nil
+	Logger         *slog.Logger
+	OnOSConfigured func() // called after OS interface/routes succeed, before split-DNS applies
 
-	// Optional Linux kernel WireGuard fast path. When enabled, MagicSock and
+	// Optional Linux kernel WireGuard fast path. When enabled, MeshSock and
 	// Tun are not used for payload transport; kernelwg configures a kernel
 	// wireguard netdev via ip/wg instead.
 	KernelWireGuard  bool
@@ -41,7 +42,7 @@ type EngineConfig struct {
 	KernelRunner     kernelwg.Runner
 }
 
-// Engine owns a wireguard-go device bound to MagicSock's UDP socket and a
+// Engine owns a wireguard-go device bound to MeshSock's UDP socket and a
 // platform TUN interface. Peer configuration is reconciled from the netmap.
 type Engine struct {
 	cfg    EngineConfig
@@ -70,7 +71,7 @@ type Engine struct {
 }
 
 // NewEngine validates cfg and constructs an Engine. Call Start to create the
-// TUN (unless injected), bring up WireGuard, and bind MagicSock.
+// TUN (unless injected), bring up WireGuard, and bind MeshSock.
 func NewEngine(cfg EngineConfig) (*Engine, error) {
 	if strings.TrimSpace(cfg.NodeID) == "" {
 		return nil, errors.New("wgengine: NodeID is required")
@@ -78,8 +79,8 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	if cfg.NodeKey == nil {
 		return nil, errors.New("wgengine: NodeKey is required")
 	}
-	if cfg.Magic == nil && !cfg.KernelWireGuard {
-		return nil, errors.New("wgengine: MagicSock is required")
+	if cfg.MeshSock == nil && !cfg.KernelWireGuard {
+		return nil, errors.New("wgengine: MeshSock is required")
 	}
 	if cfg.InterfaceName == "" {
 		cfg.InterfaceName = "fp0"
@@ -98,7 +99,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	}, nil
 }
 
-// Start creates/brings up the TUN device and WireGuard engine. The MagicSock
+// Start creates/brings up the TUN device and WireGuard engine. The MeshSock
 // passed in the config must already be started.
 func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
@@ -141,7 +142,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 	}
 	filterDev := fpfilter.Wrap(tunDev)
-	dev := device.NewDevice(filterDev, e.cfg.Magic.Bind(), newDeviceLogger(e.logger))
+	dev := device.NewDevice(filterDev, e.cfg.MeshSock.Bind(), newDeviceLogger(e.logger))
 	var sk device.NoisePrivateKey
 	copy(sk[:], e.cfg.NodeKey.Bytes())
 	clampNoisePrivateKey(&sk)
@@ -228,7 +229,7 @@ func (e *Engine) Close() error {
 
 // UpdateNetmap reconciles WireGuard peers and allowed IPs with nm. Each peer
 // gets its IPv4 /32 (and optional IPv6 /128) allowed IP plus the best known
-// direct endpoint (measured MagicSock path first, then advertised candidates).
+// direct endpoint (measured MeshSock path first, then advertised candidates).
 func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	e.mu.Lock()
 	dev := e.dev
@@ -248,9 +249,9 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	}
 	paths := map[string]PathState{}
 	relayEnabled := false
-	if e.cfg.Magic != nil {
-		paths = e.cfg.Magic.Paths()
-		relayEnabled = e.cfg.Magic.RelayEnabled()
+	if e.cfg.MeshSock != nil {
+		paths = e.cfg.MeshSock.Paths()
+		relayEnabled = e.cfg.MeshSock.RelayEnabled()
 	}
 	var kernelPeers []kernelwg.PeerConfig
 	var b strings.Builder
@@ -279,6 +280,7 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 		endpoint := choosePeerEndpoint(p, paths[p.ID], relayEnabled)
 		if endpoint != "" {
 			b.WriteString("endpoint=" + endpoint + "\n")
+			b.WriteString("persistent_keepalive_interval=25\n")
 		}
 		allowed := make([]string, 0, 4+len(p.AdvertiseRoutes))
 		b.WriteString("allowed_ip=" + ip.String() + "/32\n")
@@ -329,6 +331,9 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	e.mu.Unlock()
 	filterErr := e.updateFilter(nm)
 	e.reconcileOS(nm)
+	if e.OSConfigError() == "" && e.cfg.OnOSConfigured != nil {
+		e.cfg.OnOSConfigured()
+	}
 	e.reconcileDNS(nm)
 	return filterErr
 }
@@ -378,14 +383,14 @@ func (e *Engine) reconcileOS(nm *api.Netmap) {
 			ipv6 = a
 		}
 	}
-	var magicIP netip.Addr
-	if nm.MagicDNSIP != "" {
-		a, err := netip.ParseAddr(nm.MagicDNSIP)
+	var meshIP netip.Addr
+	if nm.MeshDNSIP != "" {
+		a, err := netip.ParseAddr(nm.MeshDNSIP)
 		if err != nil || !a.Is4() {
-			e.setOSConfigErr(fmt.Errorf("invalid MagicDNS IP %q", nm.MagicDNSIP))
+			e.setOSConfigErr(fmt.Errorf("invalid MeshDNS IP %q", nm.MeshDNSIP))
 			return
 		}
-		magicIP = a.Unmap()
+		meshIP = a.Unmap()
 	}
 	peerIPs := make([]netip.Addr, 0, len(nm.Peers))
 	extraRoutes := make([]netip.Prefix, 0)
@@ -415,7 +420,7 @@ func (e *Engine) reconcileOS(nm *api.Netmap) {
 		InterfaceName:  iface,
 		IPv4:           ip,
 		IPv6:           ipv6,
-		MagicDNSIP:     magicIP,
+		MeshDNSIP:      meshIP,
 		MeshCIDR:       cidr,
 		PeerIPs:        peerIPs,
 		ExtraRoutes:    extraRoutes,
@@ -492,12 +497,12 @@ func (e *Engine) reconcileDNS(nm *api.Netmap) {
 	managed := e.managedTun
 	iface := e.iface
 	e.mu.Unlock()
-	if !managed || iface == "" || nm == nil || nm.MagicDNSIP == "" {
+	if !managed || iface == "" || nm == nil || nm.MeshDNSIP == "" {
 		return
 	}
-	ip, err := netip.ParseAddr(nm.MagicDNSIP)
+	ip, err := netip.ParseAddr(nm.MeshDNSIP)
 	if err != nil || (!ip.Is4() && !ip.Is6()) {
-		e.setDNSConfigErr(fmt.Errorf("invalid MagicDNS IP %q", nm.MagicDNSIP))
+		e.setDNSConfigErr(fmt.Errorf("invalid MeshDNS IP %q", nm.MeshDNSIP))
 		return
 	}
 	plan, err := tunpkg.PlanDNS(tunpkg.DNSConfig{
@@ -610,7 +615,7 @@ func (e *Engine) SetPeerEndpoint(nodeID, endpoint string) error {
 		}
 		return nil
 	}
-	cfg := "public_key=" + pubHex + "\nendpoint=" + endpoint + "\n\n"
+	cfg := "public_key=" + pubHex + "\nendpoint=" + endpoint + "\npersistent_keepalive_interval=25\n\n"
 	if err := dev.IpcSet(cfg); err != nil {
 		return fmt.Errorf("wgengine: update endpoint for %s: %w", nodeID, err)
 	}
@@ -645,8 +650,7 @@ func (e *Engine) SetPeerPSK(nodeID string, psk [32]byte) error {
 		e.mu.Unlock()
 		return nil
 	}
-	cfg := "public_key=" + pubHex + "\npreshared_key=" + hex.EncodeToString(psk[:]) + "\n\n"
-	if err := dev.IpcSet(cfg); err != nil {
+	if err := dev.IpcSet(peerPSKConfig(pubHex, psk)); err != nil {
 		return fmt.Errorf("wgengine: update preshared key for %s: %w", nodeID, err)
 	}
 	e.mu.Lock()
@@ -655,6 +659,48 @@ func (e *Engine) SetPeerPSK(nodeID string, psk [32]byte) error {
 	}
 	e.mu.Unlock()
 	return nil
+}
+
+// ClearPeerPSK removes a peer's preshared key, returning WireGuard to the
+// zero-PSK state. It is used when a PQ epoch reset invalidates the old key.
+func (e *Engine) ClearPeerPSK(nodeID string) error {
+	e.mu.Lock()
+	dev := e.dev
+	kernel := e.kernel
+	pubHex, ok := e.peers[nodeID]
+	started := e.started
+	e.mu.Unlock()
+	if !started || !ok || (dev == nil && kernel == nil) {
+		return nil
+	}
+	if kernel != nil {
+		pubKeyB64, err := kernelwg.HexToBase64(pubHex)
+		if err != nil {
+			return err
+		}
+		if err := kernel.SetPSK(context.Background(), pubKeyB64, [32]byte{}); err != nil {
+			return fmt.Errorf("wgengine: clear kernel preshared key for %s: %w", nodeID, err)
+		}
+		e.mu.Lock()
+		if cur, exists := e.peers[nodeID]; exists && cur == pubHex {
+			delete(e.peerPSKs, nodeID)
+		}
+		e.mu.Unlock()
+		return nil
+	}
+	if err := dev.IpcSet(peerPSKConfig(pubHex, [32]byte{})); err != nil {
+		return fmt.Errorf("wgengine: clear preshared key for %s: %w", nodeID, err)
+	}
+	e.mu.Lock()
+	if cur, exists := e.peers[nodeID]; exists && cur == pubHex {
+		delete(e.peerPSKs, nodeID)
+	}
+	e.mu.Unlock()
+	return nil
+}
+
+func peerPSKConfig(pubHex string, psk [32]byte) string {
+	return "public_key=" + pubHex + "\npreshared_key=" + hex.EncodeToString(psk[:]) + "\n\n"
 }
 
 // PeerPSK returns the installed preshared key for a peer, if any.
@@ -689,7 +735,7 @@ func choosePeerEndpoint(p api.NodeView, path PathState, relayEnabled bool) strin
 	}
 	// With a relay fallback configured, use it for immediate first-packet
 	// delivery until a direct path probe has measured LAN/WAN connectivity.
-	// MagicSock continues direct P2P probes in the background and the daemon
+	// MeshSock continues direct P2P probes in the background and the daemon
 	// switches the WireGuard endpoint back once a direct path succeeds.
 	if relayEnabled && !direct {
 		return "relay:" + p.ID
@@ -703,8 +749,9 @@ func choosePeerEndpoint(p api.NodeView, path PathState, relayEnabled bool) strin
 	if len(cands) == 0 {
 		return ""
 	}
+	localNets := localPrivatePrefixes()
 	sort.SliceStable(cands, func(i, j int) bool {
-		return endpointPriority(cands[i]) < endpointPriority(cands[j])
+		return endpointPriorityWithLocal(cands[i], localNets) < endpointPriorityWithLocal(cands[j], localNets)
 	})
 	return cands[0].String()
 }

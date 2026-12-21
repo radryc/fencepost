@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/radryc/fencepost/pkg/api"
+	"github.com/radryc/fencepost/pkg/disco"
 	"github.com/radryc/fencepost/pkg/keys"
 	"github.com/radryc/fencepost/pkg/nat"
 )
@@ -33,7 +34,7 @@ func newKeyIdentity(t *testing.T) *keys.Identity {
 	return id
 }
 
-func startSock(t *testing.T, nodeID string, id *keys.Identity, extra ...func(*Config)) *MagicSock {
+func startSock(t *testing.T, nodeID string, id *keys.Identity, extra ...func(*Config)) *MeshSock {
 	t.Helper()
 	cfg := Config{
 		NodeID:           nodeID,
@@ -48,16 +49,16 @@ func startSock(t *testing.T, nodeID string, id *keys.Identity, extra ...func(*Co
 	}
 	m, err := New(cfg)
 	if err != nil {
-		t.Fatalf("New MagicSock: %v", err)
+		t.Fatalf("New MeshSock: %v", err)
 	}
 	if err := m.Start(context.Background()); err != nil {
-		t.Fatalf("Start MagicSock: %v", err)
+		t.Fatalf("Start MeshSock: %v", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
 	return m
 }
 
-func TestMagicSockEndpointsProbeAndNetmapUpdates(t *testing.T) {
+func TestMeshSockEndpointsProbeAndNetmapUpdates(t *testing.T) {
 	idA := newKeyIdentity(t)
 	idB := newKeyIdentity(t)
 	idC := newKeyIdentity(t)
@@ -117,7 +118,7 @@ func TestMagicSockEndpointsProbeAndNetmapUpdates(t *testing.T) {
 	}
 }
 
-func TestMagicSockSTUNDiscoveryAndFallbackPort(t *testing.T) {
+func TestMeshSockSTUNDiscoveryAndFallbackPort(t *testing.T) {
 	mapped := netip.MustParseAddrPort("203.0.113.7:41820")
 	stunAddr := startTestSTUN(t, mapped)
 	updated := make(chan struct{}, 4)
@@ -250,7 +251,7 @@ func startTestSTUN(t *testing.T, mapped netip.AddrPort) string {
 	return pc.LocalAddr().String()
 }
 
-func TestMagicSockAutomaticPortMapping(t *testing.T) {
+func TestMeshSockAutomaticPortMapping(t *testing.T) {
 	var mu sync.Mutex
 	added, deleted := false, false
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -324,7 +325,7 @@ func TestMagicSockAutomaticPortMapping(t *testing.T) {
 	}
 }
 
-func TestMagicSockRejectsInvalidConfigAndPeerKey(t *testing.T) {
+func TestMeshSockRejectsInvalidConfigAndPeerKey(t *testing.T) {
 	if _, err := New(Config{}); err == nil || !strings.Contains(err.Error(), "NodeID") {
 		t.Fatalf("New empty config error = %v", err)
 	}
@@ -336,5 +337,83 @@ func TestMagicSockRejectsInvalidConfigAndPeerKey(t *testing.T) {
 	}
 	if sock.MappingBehavior() != nat.MappingUnknown {
 		t.Fatalf("mapping = %s, want unknown", sock.MappingBehavior())
+	}
+}
+
+func TestMeshSockUnknownPeerCallbackDebounced(t *testing.T) {
+	idA := newKeyIdentity(t)
+	idB := newKeyIdentity(t)
+
+	var mu sync.Mutex
+	calls := 0
+	sockA, err := New(Config{
+		NodeID: "node-a", DiscoKey: idA.DiscoKey(), ListenAddr: "127.0.0.1:0",
+		DebounceInterval: 0, ProbeTimeout: 200 * time.Millisecond, Logger: quietLog(),
+		OnUnknownPeer: func() {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sockA.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sockA.Close() })
+
+	// Unknown peer B sends two Disco pings back-to-back.
+	sockB := startSock(t, "node-b", idB)
+	epB, err := disco.NewEndpoint("node-b", idB.DiscoKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pubA [32]byte
+	copy(pubA[:], idA.DiscoKey().PublicKey().Bytes())
+	pkt, err := epB.Seal(pubA, disco.Message{
+		Type: disco.TypePing, NodeID: "node-b", TxID: "tx-unknown-1", SentUnixMs: time.Now().UnixMilli(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := net.UDPAddrFromAddrPort(sockA.LocalAddr())
+	if _, err := sockB.conn.WriteTo(pkt, dst); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sockB.conn.WriteTo(pkt, dst); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, "OnUnknownPeer fired", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return calls == 1
+	})
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected debounced OnUnknownPeer count = 1, got %d", calls)
+	}
+}
+
+func TestEndpointPriorityWithLocal(t *testing.T) {
+	localNets := []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}
+	got := []struct {
+		addr string
+		want int
+	}{
+		{"127.0.0.1:41820", 0},
+		{"192.168.1.25:41820", 1},
+		{"203.0.113.10:41820", 2},
+		{"10.244.0.15:41820", 3}, // foreign K8s pod CIDR ranked below public WAN
+		{"172.17.0.2:41820", 3},  // foreign Docker CIDR ranked below public WAN
+	}
+	for _, tc := range got {
+		ap := netip.MustParseAddrPort(tc.addr)
+		if prio := endpointPriorityWithLocal(ap, localNets); prio != tc.want {
+			t.Errorf("endpointPriorityWithLocal(%s) = %d, want %d", tc.addr, prio, tc.want)
+		}
 	}
 }

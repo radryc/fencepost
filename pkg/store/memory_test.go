@@ -77,7 +77,7 @@ func mustTenant(t *testing.T, st Store, slug string, maxEndpoints int) *api.Tena
 		Name:                 "default",
 		CIDR:                 api.DefaultCIDR,
 		Domain:               api.DefaultDomain,
-		MagicDNSIP:           api.DefaultMagicDNSIP,
+		MeshDNSIP:           api.DefaultMeshDNSIP,
 		MaxOfflineCacheHours: 24,
 		PolicyJSON:           json.RawMessage(`{"acls":[]}`),
 		CreatedAt:            now,

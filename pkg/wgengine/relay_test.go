@@ -67,11 +67,11 @@ func TestEngineWireGuardDataPlaneOverRelay(t *testing.T) {
 	}
 	tunA := newFakeTUN("fp0", 1280)
 	tunB := newFakeTUN("fp0", 1280)
-	engA, err := NewEngine(EngineConfig{NodeID: idA.NodeID, NodeKey: idA.NodeKey(), Magic: sockA, Tun: tunA, Logger: quietLog()})
+	engA, err := NewEngine(EngineConfig{NodeID: idA.NodeID, NodeKey: idA.NodeKey(), MeshSock: sockA, Tun: tunA, Logger: quietLog()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	engB, err := NewEngine(EngineConfig{NodeID: idB.NodeID, NodeKey: idB.NodeKey(), Magic: sockB, Tun: tunB, Logger: quietLog()})
+	engB, err := NewEngine(EngineConfig{NodeID: idB.NodeID, NodeKey: idB.NodeKey(), MeshSock: sockB, Tun: tunB, Logger: quietLog()})
 	if err != nil {
 		t.Fatal(err)
 	}

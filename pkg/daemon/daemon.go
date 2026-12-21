@@ -1,6 +1,6 @@
 // Package daemon implements the fencepostd control-plane worker: it keeps a
 // node enrolled, sends heartbeats, conditionally refreshes the cached netmap,
-// serves MagicDNS from that cache, and exposes local IPC for the CLI.
+// serves MeshDNS from that cache, and exposes local IPC for the CLI.
 package daemon
 
 import (
@@ -24,7 +24,7 @@ import (
 	"github.com/radryc/fencepost/pkg/disco"
 	"github.com/radryc/fencepost/pkg/ipc"
 	"github.com/radryc/fencepost/pkg/keys"
-	"github.com/radryc/fencepost/pkg/magicdns"
+	"github.com/radryc/fencepost/pkg/meshdns"
 	"github.com/radryc/fencepost/pkg/pqc"
 	"github.com/radryc/fencepost/pkg/relay"
 	"github.com/radryc/fencepost/pkg/strata"
@@ -35,7 +35,7 @@ import (
 )
 
 // systemResolvConfPath is captured before any direct resolv.conf fallback is
-// applied so MagicDNS can forward non-mesh queries to the original upstreams.
+// applied so MeshDNS can forward non-mesh queries to the original upstreams.
 var systemResolvConfPath = "/etc/resolv.conf"
 
 // DataPlaneInactive is reported when the WireGuard/TUN data plane is not
@@ -46,8 +46,8 @@ const DataPlaneInactive = "inactive (VPN tunnel is down; run `fencepost up` or e
 type Options struct {
 	StateDir             string
 	SocketPath           string
-	DNSListen            string // host:port; "" / "off" / "disabled" disables MagicDNS
-	DiscoListen          string // UDP host:port for MagicSock/STUN/Disco; "" / "off" disables
+	DNSListen            string // host:port; "" / "off" / "disabled" disables MeshDNS
+	DiscoListen          string // UDP host:port for MeshSock/STUN/Disco; "" / "off" disables
 	STUNServers          []string
 	DiscoRefreshInterval time.Duration
 	EndpointDebounce     time.Duration
@@ -66,7 +66,7 @@ type Options struct {
 	RelayPeer            string                                                // optional relay peer node ID/name/IP (resolved from netmap)
 	RelayPort            int                                                   // relay peer TCP/WebSocket port; default 41823
 	RelayListen          string                                                // optional TCP listen address for serving /v1/relay/ws from this node
-	KernelWireGuard      bool                                                  // optional Linux kernel WireGuard fast path (disables MagicSock UDP data plane)
+	KernelWireGuard      bool                                                  // optional Linux kernel WireGuard fast path (disables MeshSock UDP data plane)
 	KernelListenPort     int                                                   // kernel WireGuard UDP listen port; default 41820
 	NewEngine            func(wgengine.EngineConfig) (*wgengine.Engine, error) // optional test/embedding hook
 	HeartbeatInterval    time.Duration
@@ -76,11 +76,11 @@ type Options struct {
 	Now                  func() time.Time
 }
 
-// Daemon owns the background sync loop, MagicDNS resolver, and IPC server.
+// Daemon owns the background sync loop, MeshDNS resolver, and IPC server.
 type Daemon struct {
 	opts     Options
 	paths    client.StatePaths
-	resolver *magicdns.Resolver
+	resolver *meshdns.Resolver
 	log      *slog.Logger
 	now      func() time.Time
 
@@ -99,9 +99,13 @@ type Daemon struct {
 	fastPollUntil          time.Time
 	lastPublishedEndpoints []string
 	endpointUpdateCh       chan struct{}
+	netmapRefreshCh        chan struct{}
+
+	probeMu      sync.Mutex
+	probingPeers map[string]bool
 
 	meshMu     sync.Mutex
-	mesh       *wgengine.MagicSock
+	mesh       *wgengine.MeshSock
 	meshNodeID string
 
 	pqMu     sync.Mutex
@@ -110,7 +114,10 @@ type Daemon struct {
 
 	dnsMu              sync.Mutex
 	dnsStarted         bool
+	dnsStarting        bool
 	dnsBindErrReported bool
+	dnsCancel          context.CancelFunc
+	dnsWG              sync.WaitGroup
 
 	engineMu        sync.Mutex
 	engine          *wgengine.Engine
@@ -159,7 +166,7 @@ func New(opts Options) (*Daemon, error) {
 	}
 	if opts.KernelWireGuard {
 		// The kernel WireGuard module owns the UDP listen port and does not use
-		// the userspace MagicSock bind; metadata/heartbeat/netmap sync still run.
+		// the userspace MeshSock bind; metadata/heartbeat/netmap sync still run.
 		opts.DiscoListen = ""
 		opts.PortMapping = false
 	}
@@ -197,11 +204,13 @@ func New(opts Options) (*Daemon, error) {
 	d := &Daemon{
 		opts:             opts,
 		paths:            client.Paths(opts.StateDir),
-		resolver:         magicdns.NewResolver(),
+		resolver:         meshdns.NewResolver(),
 		log:              opts.Logger,
 		now:              now,
 		bgCtx:            context.Background(),
 		endpointUpdateCh: make(chan struct{}, 1),
+		netmapRefreshCh:  make(chan struct{}, 1),
+		probingPeers:     make(map[string]bool),
 		status: api.DaemonStatus{
 			Version:   version.Version,
 			DataPlane: DataPlaneInactive,
@@ -222,7 +231,7 @@ func (d *Daemon) loadUpstreamDNS() {
 	upstreams := make([]netip.AddrPort, 0)
 	for _, addr := range tunpkg.ParseNameservers(data) {
 		if addr.Is4() && meshCIDR.Contains(addr.Unmap()) {
-			continue // never forward back into the mesh/MagicDNS address
+			continue // never forward back into the mesh/MeshDNS address
 		}
 		upstreams = append(upstreams, netip.AddrPortFrom(addr, 53))
 	}
@@ -254,7 +263,7 @@ func (d *Daemon) loadInitialState() {
 }
 
 // UseStrataCluster selects the Strata cluster that receives *.strata.local
-// MagicDNS answers, persists the preference, and updates the resolver live.
+// MeshDNS answers, persists the preference, and updates the resolver live.
 func (d *Daemon) UseStrataCluster(name string) (api.DaemonStatus, error) {
 	name = strings.TrimSpace(name)
 	nm := d.getNetmap()
@@ -304,8 +313,32 @@ func clusterIPv4(clusters []api.StrataCluster, name string) string {
 	return ""
 }
 
-// Resolver exposes the MagicDNS resolver for tests or embedding.
-func (d *Daemon) Resolver() *magicdns.Resolver { return d.resolver }
+// Resolver exposes the MeshDNS resolver for tests or embedding.
+func (d *Daemon) Resolver() *meshdns.Resolver { return d.resolver }
+
+// SetDNSUpstreams configures recursive upstream DNS servers on the embedded
+// MeshDNS resolver.
+func (d *Daemon) SetDNSUpstreams(upstreams []netip.AddrPort) {
+	if d.resolver != nil {
+		d.resolver.SetUpstreams(upstreams)
+	}
+}
+
+// Command executes an IPC command directly in-process for embedded callers
+// (for example the mobile bridge) without binding a local socket.
+func (d *Daemon) Command(ctx context.Context, req api.IPCRequest) api.IPCResponse {
+	return d.handleIPC(ctx, req)
+}
+
+// NotifyNetworkChange triggers an immediate endpoint discovery refresh and
+// control-plane publish (used when mobile devices roam between Wi-Fi and
+// cellular networks).
+func (d *Daemon) NotifyNetworkChange() {
+	select {
+	case d.endpointUpdateCh <- struct{}{}:
+	default:
+	}
+}
 
 // Status returns a copy of the daemon's current status.
 func (d *Daemon) Status() api.DaemonStatus {
@@ -368,6 +401,11 @@ func (d *Daemon) Status() api.DaemonStatus {
 		st.OSConfigError = eng.OSConfigError()
 		st.DNSDomains = eng.SplitDNSDomains()
 		st.DNSConfigError = eng.DNSConfigError()
+		if st.OSConfigError == "" && len(st.Routes) > 0 {
+			st.DataPlane = fmt.Sprintf("tun %s ready", st.TUNInterface)
+		} else {
+			st.DataPlane = fmt.Sprintf("tun %s (configuring)", st.TUNInterface)
+		}
 	}
 	if pq := d.pqPtr(); pq != nil {
 		epochs := pq.Epochs()
@@ -375,10 +413,86 @@ func (d *Daemon) Status() api.DaemonStatus {
 			st.PeerList[i].PQEpoch = epochs[st.PeerList[i].ID]
 		}
 	}
+	st.Ready, st.ReadyDetail = evaluateReadiness(&st, d.opts.TUNName != "", d.opts.DNSListen != "")
 	return st
 }
 
-// Run starts the IPC server, MagicDNS listener (when configured), and the
+func evaluateReadiness(st *api.DaemonStatus, wantTUN, wantDNS bool) (bool, string) {
+	if st == nil || !st.Enrolled {
+		return false, "not enrolled"
+	}
+	if st.Revoked {
+		return false, "node revoked"
+	}
+	if st.KeyRejected {
+		return false, "key rejected"
+	}
+	if st.CacheExpired {
+		return false, "offline cache expired"
+	}
+	if !st.Connected {
+		return false, "connecting to control plane"
+	}
+	if wantTUN {
+		if !st.DataPlaneActive {
+			if st.DataPlaneLastError != "" {
+				return false, st.DataPlaneLastError
+			}
+			return false, "configuring tunnel"
+		}
+		if st.OSConfigError != "" {
+			return false, st.OSConfigError
+		}
+	}
+	if wantDNS {
+		if !st.DNSRunning {
+			if st.DNSLastError != "" {
+				return false, st.DNSLastError
+			}
+			return false, "starting MeshDNS"
+		}
+		if st.DNSConfigError != "" {
+			return false, st.DNSConfigError
+		}
+	}
+	if len(st.PeerList) > 0 {
+		hasLivePath := func(path string) bool {
+			return path == wgengine.PathLan || path == wgengine.PathWan || path == wgengine.PathRelay
+		}
+		if st.ActiveCluster != "" {
+			connectorID := ""
+			for _, c := range st.StrataClusters {
+				if c.Name == st.ActiveCluster {
+					connectorID = c.ConnectorID
+					break
+				}
+			}
+			if connectorID != "" {
+				for _, p := range st.PeerList {
+					if p.ID == connectorID {
+						if !hasLivePath(p.Path) {
+							return false, fmt.Sprintf("connecting to Strata cluster %s...", st.ActiveCluster)
+						}
+						return true, ""
+					}
+				}
+			}
+		}
+		anyLive := false
+		for _, p := range st.PeerList {
+			if hasLivePath(p.Path) {
+				anyLive = true
+				break
+			}
+		}
+		if !anyLive {
+			return false, "establishing peer paths..."
+		}
+	}
+	return true, ""
+}
+
+// Run starts the IPC server, MeshDNS listener (when configured), and the
 // heartbeat/netmap loop. It blocks until ctx is canceled or a fatal listener
 // error occurs, cleaning up the socket and background goroutines on return.
 func (d *Daemon) Run(ctx context.Context) error {
@@ -389,6 +503,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.mu.Unlock()
 	defer d.closeMesh()
 	defer d.closeDataPlane()
+	defer d.stopDNS()
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 1)
@@ -398,7 +513,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if d.opts.SocketPath != ipc.DefaultNamedPipe {
+		if runtime.GOOS != "windows" && d.opts.SocketPath != ipc.DefaultNamedPipe {
 			defer func() { _ = os.Remove(d.opts.SocketPath) }()
 		}
 		wg.Add(1)
@@ -410,14 +525,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}()
 	}
 
-	// The initial refresh may create the TUN and assign the reserved MagicDNS
-	// IP, so start MagicDNS after it rather than before.
+	// The initial refresh may create the TUN and assign the reserved MeshDNS
+	// IP, so start MeshDNS after it rather than before.
 	initCtx, initCancel := context.WithTimeout(runCtx, 20*time.Second)
 	if err := d.refresh(initCtx, true); err != nil {
 		d.log.Warn("initial control-plane sync failed", "error", d.formatError(err))
 	}
 	initCancel()
-	d.startDNS(runCtx, &wg)
+	d.startDNS(runCtx)
 	d.startRelayServer(runCtx, &wg)
 	if d.opts.OTLPEndpoint != "" || d.opts.OTLPExporter != nil {
 		wg.Add(1)
@@ -434,11 +549,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			cancel()
+			d.stopDNS()
 			wg.Wait()
 			return nil
 		case err := <-errCh:
 			timer.Stop()
 			cancel()
+			d.stopDNS()
 			wg.Wait()
 			return err
 		case <-d.endpointUpdateCh:
@@ -452,14 +569,22 @@ func (d *Daemon) Run(ctx context.Context) error {
 				}
 			}
 			puCancel()
-			d.startDNS(runCtx, &wg)
+			d.startDNS(runCtx)
+		case <-d.netmapRefreshCh:
+			timer.Stop()
+			nmCtx, nmCancel := context.WithTimeout(runCtx, 20*time.Second)
+			if err := d.refresh(nmCtx, false); err != nil {
+				d.log.Debug("unknown-peer netmap refresh failed", "error", d.formatError(err))
+			}
+			nmCancel()
+			d.startDNS(runCtx)
 		case <-timer.C:
 			tickCtx, tickCancel := context.WithTimeout(runCtx, 20*time.Second)
 			if err := d.refresh(tickCtx, false); err != nil {
 				d.log.Debug("control-plane refresh failed", "error", d.formatError(err))
 			}
 			tickCancel()
-			d.startDNS(runCtx, &wg)
+			d.startDNS(runCtx)
 		}
 	}
 }
@@ -535,8 +660,10 @@ func (d *Daemon) telemetryLoop(ctx context.Context, wg *sync.WaitGroup) {
 func (d *Daemon) waitInterval() time.Duration {
 	d.mu.RLock()
 	enrolled := d.status.Enrolled
+	connected := d.status.Connected
 	revoked := d.status.Revoked
 	suspended := d.suspended
+	dnsRunning := d.status.DNSRunning
 	hbSec := d.status.HeartbeatIntervalSeconds
 	fast := d.now().Before(d.fastPollUntil)
 	d.mu.RUnlock()
@@ -553,62 +680,163 @@ func (d *Daemon) waitInterval() time.Duration {
 		}
 		interval = time.Duration(hbSec) * time.Second
 	}
+	// Self-heal incomplete local DNS/OS setup quickly instead of sleeping the
+	// full heartbeat interval (e.g. after first Wintun bring-up).
+	if connected {
+		needsRetry := d.opts.DNSListen != "" && !dnsRunning
+		if !needsRetry {
+			if eng := d.enginePtr(); eng != nil {
+				needsRetry = eng.OSConfigError() != "" || eng.DNSConfigError() != ""
+			}
+		}
+		if needsRetry && 3*time.Second < interval {
+			interval = 3 * time.Second
+		}
+	}
 	if interval < 50*time.Millisecond {
 		interval = 50 * time.Millisecond
 	}
 	return interval
 }
 
-func (d *Daemon) startDNS(ctx context.Context, wg *sync.WaitGroup) {
+func (d *Daemon) stopDNS() {
+	d.dnsMu.Lock()
+	cancel := d.dnsCancel
+	d.dnsCancel = nil
+	d.dnsStarted = false
+	d.dnsBindErrReported = false
+	d.dnsMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	d.dnsWG.Wait()
+	d.mu.Lock()
+	d.status.DNSRunning = false
+	d.status.DNSListenAddr = ""
+	d.status.DNSLastError = ""
+	d.mu.Unlock()
+}
+
+func (d *Daemon) startDNS(ctx context.Context) {
 	if d.opts.DNSListen == "" {
 		return
 	}
+	d.mu.RLock()
+	suspended := d.suspended
+	d.mu.RUnlock()
+	if suspended || ctx.Err() != nil {
+		return
+	}
 	d.dnsMu.Lock()
-	if d.dnsStarted {
+	if d.dnsStarted || d.dnsStarting {
 		d.dnsMu.Unlock()
 		return
 	}
-	pc, err := net.ListenPacket("udp", d.opts.DNSListen)
-	if err != nil {
-		report := !d.dnsBindErrReported
-		d.dnsBindErrReported = true
+	d.dnsStarting = true
+	d.dnsMu.Unlock()
+	defer func() {
+		d.dnsMu.Lock()
+		d.dnsStarting = false
 		d.dnsMu.Unlock()
+	}()
+
+	maxAttempts := 1
+	retryDelay := 100 * time.Millisecond
+	if d.enginePtr() != nil {
+		// On Windows, DAD/Wintun settling after netsh adds the MeshDNS IP can
+		// briefly delay binding the listener on first install.
+		maxAttempts = 50
+		retryDelay = 150 * time.Millisecond
+	}
+	var pc net.PacketConn
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		d.mu.RLock()
+		suspended = d.suspended
+		d.mu.RUnlock()
+		if suspended || ctx.Err() != nil {
+			return
+		}
+		pc, err = net.ListenPacket("udp", d.opts.DNSListen)
+		if err == nil {
+			break
+		}
+		if attempt+1 < maxAttempts {
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
+	if err != nil {
+		d.dnsMu.Lock()
+		alreadyStarted := d.dnsStarted
+		report := false
+		if !alreadyStarted {
+			report = !d.dnsBindErrReported
+			d.dnsBindErrReported = true
+		}
+		d.dnsMu.Unlock()
+		if alreadyStarted {
+			return
+		}
 		d.setDNSStatus("", false, err.Error())
 		if report {
 			d.recordEvent(d.now().UTC(), api.DaemonEventDoctorWarning, api.EventSeverityWarning,
-				fmt.Sprintf("MagicDNS disabled: could not bind UDP listener %s: %v", d.opts.DNSListen, err), "doctor")
-			d.log.Warn("magicdns disabled: could not bind UDP listener", "addr", d.opts.DNSListen, "error", err)
+				fmt.Sprintf("MeshDNS disabled: could not bind UDP listener %s: %v", d.opts.DNSListen, err), "doctor")
+			d.log.Warn("meshdns disabled: could not bind UDP listener", "addr", d.opts.DNSListen, "error", err)
 		}
 		return
 	}
+
+	d.mu.RLock()
+	suspended = d.suspended
+	d.mu.RUnlock()
+	if suspended || ctx.Err() != nil {
+		_ = pc.Close()
+		return
+	}
+
+	d.dnsMu.Lock()
+	if d.dnsStarted {
+		d.dnsMu.Unlock()
+		_ = pc.Close()
+		return
+	}
+	dnsCtx, dnsCancel := context.WithCancel(ctx)
+	d.dnsCancel = dnsCancel
 	d.dnsStarted = true
 	d.dnsBindErrReported = false
 	d.dnsMu.Unlock()
+
 	actualAddr := pc.LocalAddr().String()
 	tcpLn, tcpErr := net.Listen("tcp", actualAddr)
 	dnsErr := ""
 	if tcpErr != nil {
 		dnsErr = "tcp listener: " + tcpErr.Error()
 		d.recordEvent(d.now().UTC(), api.DaemonEventDoctorWarning, api.EventSeverityWarning,
-			fmt.Sprintf("MagicDNS TCP listener unavailable on %s; serving UDP only", actualAddr), "doctor")
-		d.log.Warn("magicdns TCP listener unavailable; serving UDP only", "addr", actualAddr, "error", tcpErr)
+			fmt.Sprintf("MeshDNS TCP listener unavailable on %s; serving UDP only", actualAddr), "doctor")
+		d.log.Warn("meshdns TCP listener unavailable; serving UDP only", "addr", actualAddr, "error", tcpErr)
 	}
 	d.setDNSStatus(actualAddr, true, dnsErr)
 
-	wg.Add(1)
+	d.dnsWG.Add(1)
 	go func() {
-		defer wg.Done()
-		if err := magicdns.ServeUDP(ctx, pc, d.resolver); err != nil && ctx.Err() == nil {
+		defer d.dnsWG.Done()
+		if err := meshdns.ServeUDP(dnsCtx, pc, d.resolver); err != nil && dnsCtx.Err() == nil {
 			d.setDNSStatus(actualAddr, false, err.Error())
-			d.log.Warn("magicdns UDP server exited", "error", err)
+			d.log.Warn("meshdns UDP server exited", "error", err)
 		}
 	}()
 	if tcpLn != nil {
-		wg.Add(1)
+		d.dnsWG.Add(1)
 		go func() {
-			defer wg.Done()
-			if err := magicdns.ServeTCP(ctx, tcpLn, d.resolver); err != nil && ctx.Err() == nil {
-				d.log.Warn("magicdns TCP server exited", "error", err)
+			defer d.dnsWG.Done()
+			if err := meshdns.ServeTCP(dnsCtx, tcpLn, d.resolver); err != nil && dnsCtx.Err() == nil {
+				d.log.Warn("meshdns TCP server exited", "error", err)
 			}
 		}()
 	}
@@ -669,7 +897,7 @@ type PingResult struct {
 	Initiated bool
 }
 
-func (d *Daemon) meshPtr() *wgengine.MagicSock {
+func (d *Daemon) meshPtr() *wgengine.MeshSock {
 	d.meshMu.Lock()
 	defer d.meshMu.Unlock()
 	return d.mesh
@@ -711,34 +939,42 @@ func (d *Daemon) closeDataPlane() {
 	d.mu.Unlock()
 }
 
-func (d *Daemon) ensureDataPlane(id *keys.Identity, mesh *wgengine.MagicSock) *wgengine.Engine {
+func (d *Daemon) ensureDataPlane(id *keys.Identity, mesh *wgengine.MeshSock) *wgengine.Engine {
 	if d.opts.TUNName == "" || (mesh == nil && !d.opts.KernelWireGuard) {
 		return nil
 	}
 	d.engineMu.Lock()
-	defer d.engineMu.Unlock()
 	if d.engine != nil && d.engineNodeID == id.NodeID {
-		return d.engine
+		eng := d.engine
+		d.engineMu.Unlock()
+		return eng
 	}
 	if d.engine != nil {
-		_ = d.engine.Close()
+		old := d.engine
 		d.engine = nil
 		d.engineAttempted = false
 		d.engineInitErr = ""
+		d.engineMu.Unlock()
+		_ = old.Close()
+		d.engineMu.Lock()
 	}
 	if d.engineAttempted && d.engineNodeID == id.NodeID && d.engineInitErr != "" {
+		d.engineMu.Unlock()
 		return nil
 	}
 	now := d.now().UTC()
 	e, err := d.opts.NewEngine(wgengine.EngineConfig{
 		NodeID:           id.NodeID,
 		NodeKey:          id.NodeKey(),
-		Magic:            mesh,
+		MeshSock:         mesh,
 		InterfaceName:    d.opts.TUNName,
 		MTU:              d.opts.TUNMTU,
 		Logger:           d.log,
 		KernelWireGuard:  d.opts.KernelWireGuard,
 		KernelListenPort: d.opts.KernelListenPort,
+		OnOSConfigured: func() {
+			d.startDNS(d.backgroundContext())
+		},
 	})
 	if err == nil {
 		err = e.Start(d.backgroundContext())
@@ -750,6 +986,7 @@ func (d *Daemon) ensureDataPlane(id *keys.Identity, mesh *wgengine.MagicSock) *w
 		d.engineAttempted = true
 		d.engineNodeID = id.NodeID
 		d.engineInitErr = err.Error()
+		d.engineMu.Unlock()
 		d.mu.Lock()
 		d.status.DataPlane = fmt.Sprintf("unavailable (%v)", err)
 		d.status.DataPlaneLastError = err.Error()
@@ -762,8 +999,9 @@ func (d *Daemon) ensureDataPlane(id *keys.Identity, mesh *wgengine.MagicSock) *w
 	d.engineNodeID = id.NodeID
 	d.engineAttempted = true
 	d.engineInitErr = ""
+	d.engineMu.Unlock()
 	d.mu.Lock()
-	d.status.DataPlane = fmt.Sprintf("tun %s ready", e.InterfaceName())
+	d.status.DataPlane = fmt.Sprintf("tun %s (configuring)", e.InterfaceName())
 	d.status.DataPlaneLastError = ""
 	d.mu.Unlock()
 	if nm := d.getNetmap(); nm != nil {
@@ -867,6 +1105,15 @@ func (d *Daemon) handlePQDiscoMessage(peerID string, msg disco.Message) {
 }
 
 func (d *Daemon) onPQCommit(peerID string, psk [32]byte, epoch uint64) {
+	if epoch == 0 {
+		d.log.Debug("PQ preshared key reset", "peer", peerID)
+		if eng := d.enginePtr(); eng != nil {
+			if err := eng.ClearPeerPSK(peerID); err != nil {
+				d.log.Debug("clear PQ preshared key failed", "peer", peerID, "error", err)
+			}
+		}
+		return
+	}
 	d.log.Debug("PQ preshared key committed", "peer", peerID, "epoch", epoch)
 	if eng := d.enginePtr(); eng != nil {
 		if err := eng.SetPeerPSK(peerID, psk); err != nil {
@@ -880,10 +1127,16 @@ func (d *Daemon) applyPQKeysToEngine(eng *wgengine.Engine) {
 	if pq == nil || eng == nil {
 		return
 	}
-	for peerID := range pq.Epochs() {
-		if psk, epoch, ok := pq.ActivePSK(peerID); ok && epoch > 0 {
+	for peerID, epoch := range pq.Epochs() {
+		if psk, activeEpoch, ok := pq.ActivePSK(peerID); ok && epoch > 0 && activeEpoch > 0 {
 			if err := eng.SetPeerPSK(peerID, psk); err != nil {
 				d.log.Debug("apply PQ preshared key failed", "peer", peerID, "error", err)
+			}
+			continue
+		}
+		if _, had := eng.PeerPSK(peerID); had {
+			if err := eng.ClearPeerPSK(peerID); err != nil {
+				d.log.Debug("clear PQ preshared key failed", "peer", peerID, "error", err)
 			}
 		}
 	}
@@ -903,13 +1156,9 @@ func (d *Daemon) syncPQPeers(nm *api.Netmap) {
 		desired[p.ID] = true
 		var psk [32]byte
 		var epoch uint64
-		if eng := d.enginePtr(); eng != nil {
-			if got, ok := eng.PeerPSK(p.ID); ok {
-				psk = got
-				if _, e, ok := pq.ActivePSK(p.ID); ok {
-					epoch = e
-				}
-			}
+		if got, e, ok := pq.ActivePSK(p.ID); ok && e > 0 {
+			psk = got
+			epoch = e
 		}
 		if err := pq.RegisterPeer(p.ID, key, psk, epoch); err != nil {
 			d.log.Debug("PQ peer registration failed", "peer", p.ID, "error", err)
@@ -1043,12 +1292,16 @@ func (d *Daemon) Enroll(ctx context.Context, req api.IPCRequest) (api.DaemonStat
 	d.mu.Lock()
 	d.suspended = false
 	d.mu.Unlock()
-	// Drop any previous identity's sockets/engine and refresh immediately so
+	// Drop any previous identity's listeners/engine and refresh immediately so
 	// the newly enrolled node comes up without restarting the service.
+	d.stopDNS()
 	d.closeDataPlane()
 	d.closeMesh()
 	d.closePQ()
-	_ = d.refresh(ctx, true)
+	if err := d.refresh(ctx, true); err != nil {
+		return d.Status(), err
+	}
+	d.startDNS(d.backgroundContext())
 	return d.Status(), nil
 }
 
@@ -1103,8 +1356,11 @@ func (d *Daemon) enrollRegister(ctx context.Context, req api.IPCRequest) error {
 		}
 	}
 	osName := api.OSLinux
-	if runtime.GOOS == "windows" {
+	switch runtime.GOOS {
+	case "windows":
 		osName = api.OSWindows
+	case "android":
+		osName = api.OSAndroid
 	}
 	regReq := &api.RegisterRequest{
 		TenantID:      inviteTenant,
@@ -1232,7 +1488,7 @@ func (d *Daemon) getNetmap() *api.Netmap {
 	return d.netmap
 }
 
-func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MagicSock, error) {
+func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MeshSock, error) {
 	if d.opts.DiscoListen == "" {
 		return nil, nil
 	}
@@ -1264,6 +1520,12 @@ func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MagicSock, error) {
 			default:
 			}
 		},
+		OnUnknownPeer: func() {
+			select {
+			case d.netmapRefreshCh <- struct{}{}:
+			default:
+			}
+		},
 		OnPeerMessage: func(peerID string, msg disco.Message) {
 			go d.handlePQDiscoMessage(peerID, msg)
 		},
@@ -1289,7 +1551,7 @@ func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MagicSock, error) {
 	return m, nil
 }
 
-func (d *Daemon) publishEndpoints(ctx context.Context, cl *client.Client, cfg *client.Config, mesh *wgengine.MagicSock) error {
+func (d *Daemon) publishEndpoints(ctx context.Context, cl *client.Client, cfg *client.Config, mesh *wgengine.MeshSock) error {
 	if mesh == nil {
 		return nil
 	}
@@ -1314,10 +1576,125 @@ func (d *Daemon) publishEndpoints(ctx context.Context, cl *client.Client, cfg *c
 	return nil
 }
 
+// scheduleMissingPathProbes asynchronously probes peers that have no path yet
+// (for example immediately after enrollment or a service restart). Each peer
+// gets at most one retry goroutine that probes immediately, initiates a
+// best-effort control-plane punch if the first probe misses, and retries with
+// backoff up to 120s so newly enrolled nodes converge quickly.
+func (d *Daemon) scheduleMissingPathProbes(mesh *wgengine.MeshSock, nm *api.Netmap) {
+	if nm == nil || len(nm.Peers) == 0 || mesh == nil {
+		return
+	}
+	paths := mesh.Paths()
+	bg := d.backgroundContext()
+	for _, peer := range nm.Peers {
+		if _, ok := mesh.Peer(peer.ID); !ok {
+			continue
+		}
+		if path, ok := paths[peer.ID]; ok && path.Type != "" && path.Type != wgengine.PathNone {
+			continue
+		}
+		d.probeMu.Lock()
+		if d.probingPeers == nil {
+			d.probingPeers = make(map[string]bool)
+		}
+		if d.probingPeers[peer.ID] {
+			d.probeMu.Unlock()
+			continue
+		}
+		d.probingPeers[peer.ID] = true
+		d.probeMu.Unlock()
+
+		go func(peerID string) {
+			defer func() {
+				d.probeMu.Lock()
+				delete(d.probingPeers, peerID)
+				d.probeMu.Unlock()
+			}()
+			started := time.Now()
+			deadline := started.Add(120 * time.Second)
+			punched := false
+			for {
+				if bg.Err() != nil {
+					return
+				}
+				d.mu.RLock()
+				suspended := d.suspended
+				d.mu.RUnlock()
+				if suspended || d.meshPtr() != mesh {
+					return
+				}
+				if _, ok := mesh.Peer(peerID); !ok {
+					return
+				}
+				if p, ok := mesh.Paths()[peerID]; ok && p.Type != "" && p.Type != wgengine.PathNone {
+					return
+				}
+				cctx, cancel := context.WithTimeout(bg, maxDaemonDuration(2*time.Second, 2*d.opts.DiscoProbeTimeout))
+				state, err := mesh.ProbePeer(cctx, peerID, nil, d.opts.DiscoProbeTimeout)
+				cancel()
+				if err == nil && state != nil {
+					d.updateEnginePeerEndpoint(peerID, state.Endpoint)
+					return
+				}
+				d.log.Debug("startup peer probe failed", "peer", peerID, "error", err)
+				if !punched {
+					punched = true
+					d.initiatePunchBestEffort(bg, peerID)
+				}
+				if time.Now().After(deadline) {
+					return
+				}
+				delay := 2 * time.Second
+				if time.Since(started) > 30*time.Second {
+					delay = 5 * time.Second
+				}
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-bg.Done():
+					timer.Stop()
+					return
+				}
+			}
+		}(peer.ID)
+	}
+}
+
+func (d *Daemon) initiatePunchBestEffort(ctx context.Context, peerID string) {
+	mesh := d.meshPtr()
+	if mesh == nil {
+		return
+	}
+	cfg, err := client.LoadConfig(d.paths.ConfigPath)
+	if err != nil || cfg == nil || !cfg.Enrolled || cfg.ControlURL == "" || cfg.TenantID == "" {
+		return
+	}
+	id, err := keys.Load(d.paths.KeysPath)
+	if err != nil {
+		return
+	}
+	eps := mesh.Endpoints()
+	if len(eps) == 0 {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cl := client.New(cfg.ControlURL, id)
+	if _, err := cl.Punch(pctx, cfg.TenantID, peerID, api.PunchRequest{
+		Endpoints: eps,
+		TTLSec:    120,
+	}); err != nil {
+		d.log.Debug("best-effort startup punch failed", "peer", peerID, "error", d.formatError(err))
+		return
+	}
+	d.setFastPollUntil(d.now().Add(60 * time.Second))
+}
+
 // schedulePeerReprobes asynchronously re-probes known peers after our
 // advertised endpoints change (for example when the host roams between
 // networks) so WireGuard and path state converge immediately.
-func (d *Daemon) schedulePeerReprobes(mesh *wgengine.MagicSock) {
+func (d *Daemon) schedulePeerReprobes(mesh *wgengine.MeshSock) {
 	nm := d.getNetmap()
 	if nm == nil || len(nm.Peers) == 0 || mesh == nil {
 		return
@@ -1410,7 +1787,7 @@ func (d *Daemon) Ping(ctx context.Context, target string) (*PingResult, error) {
 	return &PingResult{PeerID: target, Initiated: true}, nil
 }
 
-func (d *Daemon) handlePendingPunches(ctx context.Context, cl *client.Client, cfg *client.Config, hb *api.HeartbeatResponse, mesh *wgengine.MagicSock) {
+func (d *Daemon) handlePendingPunches(ctx context.Context, cl *client.Client, cfg *client.Config, hb *api.HeartbeatResponse, mesh *wgengine.MeshSock) {
 	now := d.now().UTC()
 	serverRef := hb.ServerTime.UTC()
 	for _, p := range hb.PendingPunches {
@@ -1461,7 +1838,7 @@ func (d *Daemon) handlePendingPunches(ctx context.Context, cl *client.Client, cf
 	}
 }
 
-func (d *Daemon) scheduleProbe(mesh *wgengine.MagicSock, peerID string, endpoints []string, startAt, serverRef, receivedAt time.Time) {
+func (d *Daemon) scheduleProbe(mesh *wgengine.MeshSock, peerID string, endpoints []string, startAt, serverRef, receivedAt time.Time) {
 	delay := time.Duration(0)
 	if !serverRef.IsZero() {
 		delay = startAt.Sub(serverRef) - time.Since(receivedAt)
@@ -1582,6 +1959,9 @@ func (d *Daemon) handleIPC(ctx context.Context, req api.IPCRequest) api.IPCRespo
 			return api.IPCResponse{OK: false, Error: "VPN is down; run `fencepost up` to reconnect", Status: &cur}
 		}
 		err := d.refresh(ctx, true)
+		if err == nil {
+			d.startDNS(d.backgroundContext())
+		}
 		st := d.Status()
 		if err != nil {
 			return api.IPCResponse{OK: false, Error: d.formatError(err), Status: &st}
@@ -1596,6 +1976,9 @@ func (d *Daemon) handleIPC(ctx context.Context, req api.IPCRequest) api.IPCRespo
 		d.suspended = false
 		d.mu.Unlock()
 		err := d.refresh(ctx, true)
+		if err == nil {
+			d.startDNS(d.backgroundContext())
+		}
 		st := d.Status()
 		if err != nil {
 			return api.IPCResponse{OK: false, Error: d.formatError(err), Status: &st}
@@ -1655,7 +2038,7 @@ func (d *Daemon) formatError(err error) string {
 	return err.Error()
 }
 
-// disconnect stops the WireGuard data plane and MagicSock discovery while
+// disconnect stops the WireGuard data plane and MeshSock discovery while
 // keeping the daemon process and IPC endpoint running in a suspended state.
 func (d *Daemon) disconnect(now time.Time) {
 	d.mu.Lock()
@@ -1670,6 +2053,7 @@ func (d *Daemon) disconnect(now time.Time) {
 		d.appendEventLocked(now, api.DaemonEventDisconnected, api.EventSeverityInfo, "VPN disconnected", "status")
 	}
 	d.mu.Unlock()
+	d.stopDNS()
 	d.closeDataPlane()
 	d.closeMesh()
 }
@@ -1799,8 +2183,8 @@ func (d *Daemon) syncMap(ctx context.Context, cl *client.Client, cfg *client.Con
 		cfg.LastETag = nm.ETag
 	}
 	cfg.LastSync = now
-	if nm.MagicDNSIP != "" {
-		cfg.MagicDNSIP = nm.MagicDNSIP
+	if nm.MeshDNSIP != "" {
+		cfg.MeshDNSIP = nm.MeshDNSIP
 	}
 	if nm.Self.IPv4 != "" {
 		cfg.IPv4 = nm.Self.IPv4
@@ -1847,7 +2231,11 @@ func (d *Daemon) applyConfig(cfg *client.Config) {
 	st.Hostname = cfg.Hostname
 	st.IPv4 = cfg.IPv4
 	st.Domain = cfg.Domain
-	st.MagicDNSIP = cfg.MagicDNSIP
+	meshDNSIP := cfg.MeshDNSIP
+	if meshDNSIP == "" {
+		meshDNSIP = api.DefaultMeshDNSIP
+	}
+	st.MeshDNSIP = meshDNSIP
 	st.ETag = cfg.LastETag
 	if cfg.ActiveCluster != "" {
 		st.ActiveCluster = cfg.ActiveCluster
@@ -1920,8 +2308,8 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 	if nm.Network.Domain != "" {
 		st.Domain = nm.Network.Domain
 	}
-	if nm.MagicDNSIP != "" {
-		st.MagicDNSIP = nm.MagicDNSIP
+	if nm.MeshDNSIP != "" {
+		st.MeshDNSIP = nm.MeshDNSIP
 	}
 	if nm.HeartbeatIntervalSeconds > 0 {
 		st.HeartbeatIntervalSeconds = nm.HeartbeatIntervalSeconds
@@ -1932,6 +2320,7 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 			d.log.Debug("relay fallback configuration failed", "error", err)
 		}
 		mesh.UpdateNetmap(nm)
+		d.scheduleMissingPathProbes(mesh, nm)
 	}
 	d.resolver.SetServedDomains(servedDomainsForNetmap(nm))
 	d.resolver.UpdateWithStrata(nm, activeCluster)
@@ -2081,7 +2470,7 @@ func (d *Daemon) setUnenrolled() {
 	d.status.Hostname = ""
 	d.status.IPv4 = ""
 	d.status.Domain = ""
-	d.status.MagicDNSIP = ""
+	d.status.MeshDNSIP = ""
 	d.status.ETag = ""
 	d.status.NetmapVersion = 0
 	d.status.PolicyVersion = 0
@@ -2105,6 +2494,7 @@ func (d *Daemon) setUnenrolled() {
 	d.lastPublishedEndpoints = nil
 	d.netmap = nil
 	d.mu.Unlock()
+	d.stopDNS()
 	d.closeDataPlane()
 	d.closeMesh()
 	d.closePQ()

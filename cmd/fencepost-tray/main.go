@@ -1,6 +1,7 @@
-// Command fencepost-tray is the optional per-user notification helper. It
-// polls fencepostd IPC events and displays desktop/taskbar notifications; it
-// is not required on headless or server installs.
+// Command fencepost-tray is the optional per-user notification helper. On
+// Windows it shows a persistent taskbar notification-area indicator with
+// connection status, native notifications, and quick actions; on other OSes it
+// polls fencepostd IPC events and displays desktop notifications.
 package main
 
 import (
@@ -13,7 +14,6 @@ import (
 	"time"
 
 	"github.com/radryc/fencepost/pkg/ipc"
-	"github.com/radryc/fencepost/pkg/tray"
 	"github.com/radryc/fencepost/pkg/version"
 )
 
@@ -40,23 +40,10 @@ func main() {
 	if env := os.Getenv("FENCEPOST_IPC_SOCKET"); env != "" && sock == ipc.DefaultSocketPath() {
 		sock = env
 	}
-	mon := &tray.Monitor{
-		Source:   tray.IPCClient{Socket: sock},
-		Notifier: tray.SystemNotifier(),
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	ticker := time.NewTicker(*interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if _, err := mon.Poll(ctx); err != nil {
-				// Daemon may not be running yet; keep polling quietly.
-				continue
-			}
-		}
+	if err := runTray(ctx, sock, *interval); err != nil {
+		fmt.Fprintln(os.Stderr, "fencepost-tray:", err)
+		os.Exit(1)
 	}
 }

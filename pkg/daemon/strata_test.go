@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"net"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -83,7 +82,7 @@ func registerConnectorNode(t *testing.T, admin *client.AdminClient, controlURL, 
 	return res
 }
 
-func TestDaemonStrataClustersAndMagicDNSSelection(t *testing.T) {
+func TestDaemonStrataClustersAndMeshDNSSelection(t *testing.T) {
 	controlURL, admin, token := startControl(t, 5)
 	dir := t.TempDir()
 	enrollNode(t, controlURL, token, dir, "laptop")
@@ -91,7 +90,7 @@ func TestDaemonStrataClustersAndMagicDNSSelection(t *testing.T) {
 	prod := registerConnectorNode(t, admin, controlURL, "prod-eu")
 
 	opts := meshOptions(dir)
-	opts.SocketPath = filepath.Join(t.TempDir(), "fencepostd.sock")
+	opts.SocketPath = testIPCSocket(t)
 	opts.Logger = quietLogger()
 	opts.PQRotationInterval = -1
 	d, err := New(opts)
@@ -130,7 +129,7 @@ func TestDaemonStrataClustersAndMagicDNSSelection(t *testing.T) {
 	if !resp.OK || resp.Status == nil || resp.Status.ActiveCluster != "strata-dev" {
 		t.Fatalf("strata use response = %+v", resp)
 	}
-	// Use the live resolver through a fresh IPC status and query MagicDNS.
+	// Use the live resolver through a fresh IPC status and query MeshDNS.
 	waitFor(t, "active cluster persisted to config", func() bool {
 		cfg, err := client.LoadConfig(client.Paths(dir).ConfigPath)
 		return err == nil && cfg.ActiveCluster == "strata-dev"

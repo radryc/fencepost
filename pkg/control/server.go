@@ -141,6 +141,7 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/networks/{networkID}/policy", s.handleGetPolicy)
 	s.mux.HandleFunc("PUT /v1/tenants/{tenantID}/networks/{networkID}/policy", s.handlePutPolicy)
+	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/networks/{networkID}/meshdns", s.handleMeshDNS)
 	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/networks/{networkID}/dns-records", s.handleListDNSRecords)
 	s.mux.HandleFunc("POST /v1/tenants/{tenantID}/networks/{networkID}/dns-records", s.handleCreateDNSRecord)
 	s.mux.HandleFunc("DELETE /v1/tenants/{tenantID}/networks/{networkID}/dns-records/{recordID}", s.handleDeleteDNSRecord)

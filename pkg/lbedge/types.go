@@ -430,7 +430,7 @@ func (s Service) Valid() bool {
 	return !strings.EqualFold(strings.TrimSpace(s.Protocol), "udp")
 }
 
-// Hostnames returns the Strata MagicDNS convenience names for the service:
+// Hostnames returns the Strata MeshDNS convenience names for the service:
 // <external_port>.lb.strata.local and <service_name>.lb.strata.local.
 func (s Service) Hostnames() []string {
 	out := make([]string, 0, 2)

@@ -1,5 +1,5 @@
 // Package wgengine implements Fencepost's userspace network engine. This file
-// provides the initial MagicSock layer: a single UDP socket that performs
+// provides the initial MeshSock layer: a single UDP socket that performs
 // STUN reflexive discovery, publishes LAN + reflexive endpoints, answers
 // authenticated Disco Ping/Pong probes, and tracks per-peer direct paths.
 package wgengine
@@ -28,8 +28,10 @@ import (
 	"golang.zx2c4.com/wireguard/conn"
 )
 
-// BindSize is the batch size used by the MagicSock WireGuard bind.
+// BindSize is the batch size used by the MeshSock WireGuard bind.
 const BindSize = 1
+
+var overlayCGNAT = netip.MustParsePrefix("100.64.0.0/10")
 
 // Path type values reported in PathState and daemon status.
 const (
@@ -39,7 +41,7 @@ const (
 	PathNone  = "none"
 )
 
-// Config configures a MagicSock.
+// Config configures a MeshSock.
 type Config struct {
 	NodeID             string
 	DiscoKey           *ecdh.PrivateKey
@@ -56,6 +58,7 @@ type Config struct {
 	Logger             *slog.Logger
 	Now                func() time.Time
 	OnUpdate           func() // called after the published endpoint list changes
+	OnUnknownPeer      func() // called (debounced) when an unknown peer sends a Disco ping
 	OnPeerMessage      func(peerID string, msg disco.Message)
 	RelayURL           string             // optional ws(s):// relay fallback endpoint
 	MachineKey         ed25519.PrivateKey // authenticates relay WebSocket handshakes
@@ -100,8 +103,8 @@ type probeReply struct {
 	rtt   time.Duration
 }
 
-// MagicSock owns the single UDP socket used for Disco and STUN.
-type MagicSock struct {
+// MeshSock owns the single UDP socket used for Disco and STUN.
+type MeshSock struct {
 	cfg      Config
 	endpoint *disco.Endpoint
 	log      *slog.Logger
@@ -122,9 +125,10 @@ type MagicSock struct {
 	endpoints     []string
 	reflexive     netip.AddrPort
 	mapping       nat.MappingBehavior
-	lastNotified  []string
-	lastNotify    time.Time
-	pendingSTUN   map[[12]byte]chan stunResult
+	lastNotified       []string
+	lastNotify         time.Time
+	lastUnknownRefresh time.Time
+	pendingSTUN        map[[12]byte]chan stunResult
 	pendingProbes map[string]pendingProbe
 	mapped        netip.AddrPort
 
@@ -143,43 +147,43 @@ type MagicSock struct {
 type wgPacket struct {
 	data []byte
 	from netip.AddrPort
-	ep   *magicEndpoint
+	ep   *meshEndpoint
 }
 
-type magicEndpoint struct {
+type meshEndpoint struct {
 	dst    netip.AddrPort
 	relay  bool
 	peerID string
 }
 
-var _ conn.Endpoint = (*magicEndpoint)(nil)
+var _ conn.Endpoint = (*meshEndpoint)(nil)
 
-func (e *magicEndpoint) ClearSrc()           {}
-func (e *magicEndpoint) SrcToString() string { return "" }
-func (e *magicEndpoint) DstToString() string {
+func (e *meshEndpoint) ClearSrc()           {}
+func (e *meshEndpoint) SrcToString() string { return "" }
+func (e *meshEndpoint) DstToString() string {
 	if e.relay {
 		return "relay:" + e.peerID
 	}
 	return e.dst.String()
 }
-func (e *magicEndpoint) DstToBytes() []byte {
+func (e *meshEndpoint) DstToBytes() []byte {
 	if e.relay {
 		return []byte("relay:" + e.peerID)
 	}
 	b, _ := e.dst.MarshalBinary()
 	return b
 }
-func (e *magicEndpoint) DstIP() netip.Addr {
+func (e *meshEndpoint) DstIP() netip.Addr {
 	if e.relay {
 		return netip.Addr{}
 	}
 	return e.dst.Addr()
 }
-func (e *magicEndpoint) SrcIP() netip.Addr { return netip.Addr{} }
+func (e *meshEndpoint) SrcIP() netip.Addr { return netip.Addr{} }
 
-// New validates cfg and constructs a MagicSock. Call Start to bind the UDP
+// New validates cfg and constructs a MeshSock. Call Start to bind the UDP
 // socket and begin discovery.
-func New(cfg Config) (*MagicSock, error) {
+func New(cfg Config) (*MeshSock, error) {
 	if strings.TrimSpace(cfg.NodeID) == "" {
 		return nil, errors.New("wgengine: NodeID is required")
 	}
@@ -214,7 +218,7 @@ func New(cfg Config) (*MagicSock, error) {
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
-	return &MagicSock{
+	return &MeshSock{
 		cfg:           cfg,
 		endpoint:      ep,
 		log:           cfg.Logger,
@@ -229,11 +233,11 @@ func New(cfg Config) (*MagicSock, error) {
 
 // Start binds the UDP socket, runs initial endpoint discovery, and starts the
 // packet reader and periodic endpoint refresh loop.
-func (m *MagicSock) Start(ctx context.Context) error {
+func (m *MeshSock) Start(ctx context.Context) error {
 	m.mu.Lock()
 	if m.started {
 		m.mu.Unlock()
-		return errors.New("wgengine: MagicSock already started")
+		return errors.New("wgengine: MeshSock already started")
 	}
 	conn, err := listenUDP(m.cfg.ListenAddr)
 	if err != nil {
@@ -275,7 +279,7 @@ func (m *MagicSock) Start(ctx context.Context) error {
 	return nil
 }
 
-func (m *MagicSock) portMappingClientIP() netip.Addr {
+func (m *MeshSock) portMappingClientIP() netip.Addr {
 	m.mu.RLock()
 	override := m.cfg.PortMapClientIP
 	local := m.localAddr
@@ -301,7 +305,7 @@ func (m *MagicSock) portMappingClientIP() netip.Addr {
 	return netip.Addr{}
 }
 
-func (m *MagicSock) portMappingLoop(ctx context.Context) {
+func (m *MeshSock) portMappingLoop(ctx context.Context) {
 	defer m.wg.Done()
 	lifetime := m.cfg.PortMapLifetime
 	if lifetime <= 0 {
@@ -362,7 +366,7 @@ func (m *MagicSock) portMappingLoop(ctx context.Context) {
 	}
 }
 
-func (m *MagicSock) setMappedEndpoint(ctx context.Context, ep netip.AddrPort) {
+func (m *MeshSock) setMappedEndpoint(ctx context.Context, ep netip.AddrPort) {
 	m.mu.Lock()
 	if m.mapped == ep {
 		m.mu.Unlock()
@@ -377,7 +381,7 @@ func (m *MagicSock) setMappedEndpoint(ctx context.Context, ep netip.AddrPort) {
 
 // Close stops readers/loops and closes the UDP socket. It is safe to call
 // multiple times.
-func (m *MagicSock) Close() error {
+func (m *MeshSock) Close() error {
 	m.mu.Lock()
 	if !m.started {
 		m.mu.Unlock()
@@ -400,7 +404,7 @@ func (m *MagicSock) Close() error {
 	return nil
 }
 
-func (m *MagicSock) stopRelay() {
+func (m *MeshSock) stopRelay() {
 	m.relayMu.Lock()
 	cancel := m.relayCancel
 	client := m.relayClient
@@ -418,14 +422,14 @@ func (m *MagicSock) stopRelay() {
 }
 
 // RelayEnabled reports whether a relay fallback endpoint is configured.
-func (m *MagicSock) RelayEnabled() bool {
+func (m *MeshSock) RelayEnabled() bool {
 	m.relayMu.Lock()
 	defer m.relayMu.Unlock()
 	return m.relayURL != ""
 }
 
 // SetRelayURL enables, replaces, or disables the WebSocket relay fallback.
-func (m *MagicSock) SetRelayURL(raw string) error {
+func (m *MeshSock) SetRelayURL(raw string) error {
 	raw = strings.TrimSpace(raw)
 	m.relayMu.Lock()
 	if raw == m.relayURL && m.relayClient != nil {
@@ -494,13 +498,13 @@ func (m *MagicSock) SetRelayURL(raw string) error {
 	return nil
 }
 
-func (m *MagicSock) relayClientPtr() *relay.Client {
+func (m *MeshSock) relayClientPtr() *relay.Client {
 	m.relayMu.Lock()
 	defer m.relayMu.Unlock()
 	return m.relayClient
 }
 
-func (m *MagicSock) handleRelayFrame(frame relay.Frame) {
+func (m *MeshSock) handleRelayFrame(frame relay.Frame) {
 	m.mu.Lock()
 	peerID, ok := m.nodeKeyToPeer[frame.SrcKey]
 	var ch chan wgPacket
@@ -518,14 +522,14 @@ func (m *MagicSock) handleRelayFrame(frame relay.Frame) {
 	if !ok || ch == nil {
 		return
 	}
-	packet := wgPacket{data: frame.Payload, ep: &magicEndpoint{relay: true, peerID: peerID}}
+	packet := wgPacket{data: frame.Payload, ep: &meshEndpoint{relay: true, peerID: peerID}}
 	select {
 	case ch <- packet:
 	default:
 	}
 }
 
-func (m *MagicSock) noteRelayPath(peerID string) {
+func (m *MeshSock) noteRelayPath(peerID string) {
 	m.mu.Lock()
 	if m.peers[peerID].ID != "" {
 		path := m.paths[peerID]
@@ -541,7 +545,7 @@ func (m *MagicSock) noteRelayPath(peerID string) {
 
 // BindResetLocked closes the current WireGuard receive channel, unblocking any
 // active ReceiveFunc with net.ErrClosed. Callers must hold m.mu.
-func (m *MagicSock) bindResetLocked() {
+func (m *MeshSock) bindResetLocked() {
 	if m.bindOpen {
 		close(m.bindClosed)
 	}
@@ -550,24 +554,24 @@ func (m *MagicSock) bindResetLocked() {
 	m.bindClosed = nil
 }
 
-// Bind returns a wireguard-go conn.Bind adapter backed by this MagicSock's UDP
-// socket. Bind lifecycle (Open/Close) is independent from MagicSock.Start/Close
+// Bind returns a wireguard-go conn.Bind adapter backed by this MeshSock's UDP
+// socket. Bind lifecycle (Open/Close) is independent from MeshSock.Start/Close
 // so WireGuard rebinds (for example on listen_port updates) do not disrupt
 // STUN/Disco discovery.
-func (m *MagicSock) Bind() conn.Bind { return &magicBind{m: m} }
+func (m *MeshSock) Bind() conn.Bind { return &meshBind{m: m} }
 
-type magicBind struct {
-	m *MagicSock
+type meshBind struct {
+	m *MeshSock
 }
 
-var _ conn.Bind = (*magicBind)(nil)
+var _ conn.Bind = (*meshBind)(nil)
 
-func (b *magicBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
+func (b *meshBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 	m := b.m
 	m.mu.Lock()
 	if !m.started {
 		m.mu.Unlock()
-		return nil, 0, errors.New("wgengine: MagicSock is not started")
+		return nil, 0, errors.New("wgengine: MeshSock is not started")
 	}
 	m.bindResetLocked()
 	ch := make(chan wgPacket, 256)
@@ -593,7 +597,7 @@ func (b *magicBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 				if pkt.ep != nil {
 					eps[0] = pkt.ep
 				} else {
-					eps[0] = &magicEndpoint{dst: pkt.from}
+					eps[0] = &meshEndpoint{dst: pkt.from}
 				}
 				return 1, nil
 			case <-closed:
@@ -604,7 +608,7 @@ func (b *magicBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 	return []conn.ReceiveFunc{recv}, actualPort, nil
 }
 
-func (b *magicBind) Close() error {
+func (b *meshBind) Close() error {
 	m := b.m
 	m.mu.Lock()
 	m.bindResetLocked()
@@ -612,10 +616,10 @@ func (b *magicBind) Close() error {
 	return nil
 }
 
-func (b *magicBind) SetMark(_ uint32) error { return nil }
+func (b *meshBind) SetMark(_ uint32) error { return nil }
 
-func (b *magicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
-	me, ok := ep.(*magicEndpoint)
+func (b *meshBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	me, ok := ep.(*meshEndpoint)
 	if !ok || me == nil {
 		return errors.New("wgengine: unexpected endpoint type")
 	}
@@ -663,25 +667,25 @@ func (b *magicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	return nil
 }
 
-func (b *magicBind) ParseEndpoint(s string) (conn.Endpoint, error) {
+func (b *meshBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	if strings.HasPrefix(s, "relay:") {
 		peerID := strings.TrimSpace(strings.TrimPrefix(s, "relay:"))
 		if peerID == "" {
 			return nil, fmt.Errorf("wgengine: invalid relay endpoint %q", s)
 		}
-		return &magicEndpoint{relay: true, peerID: peerID}, nil
+		return &meshEndpoint{relay: true, peerID: peerID}, nil
 	}
 	cands := parseCandidateEndpoints([]string{s})
 	if len(cands) == 0 {
 		return nil, fmt.Errorf("wgengine: invalid endpoint %q", s)
 	}
-	return &magicEndpoint{dst: cands[0]}, nil
+	return &meshEndpoint{dst: cands[0]}, nil
 }
 
-func (b *magicBind) BatchSize() int { return BindSize }
+func (b *meshBind) BatchSize() int { return BindSize }
 
 // LocalAddr returns the bound UDP address.
-func (m *MagicSock) LocalAddr() netip.AddrPort {
+func (m *MeshSock) LocalAddr() netip.AddrPort {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.localAddr
@@ -689,21 +693,21 @@ func (m *MagicSock) LocalAddr() netip.AddrPort {
 
 // Endpoints returns a copy of the currently advertised LAN + reflexive
 // endpoints.
-func (m *MagicSock) Endpoints() []string {
+func (m *MeshSock) Endpoints() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return append([]string(nil), m.endpoints...)
 }
 
 // ReflexiveEndpoint returns the most recent STUN-mapped endpoint, if any.
-func (m *MagicSock) ReflexiveEndpoint() netip.AddrPort {
+func (m *MeshSock) ReflexiveEndpoint() netip.AddrPort {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.reflexive
 }
 
 // MappingBehavior returns the last STUN mapping classification.
-func (m *MagicSock) MappingBehavior() nat.MappingBehavior {
+func (m *MeshSock) MappingBehavior() nat.MappingBehavior {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.mapping == "" {
@@ -713,7 +717,7 @@ func (m *MagicSock) MappingBehavior() nat.MappingBehavior {
 }
 
 // Paths returns a copy of all known peer path measurements.
-func (m *MagicSock) Paths() map[string]PathState {
+func (m *MeshSock) Paths() map[string]PathState {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make(map[string]PathState, len(m.paths))
@@ -724,7 +728,7 @@ func (m *MagicSock) Paths() map[string]PathState {
 }
 
 // Peer returns netmap information for nodeID.
-func (m *MagicSock) Peer(nodeID string) (PeerInfo, bool) {
+func (m *MeshSock) Peer(nodeID string) (PeerInfo, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	p, ok := m.peers[nodeID]
@@ -737,7 +741,7 @@ func (m *MagicSock) Peer(nodeID string) (PeerInfo, bool) {
 
 // UpdateNetmap replaces the peer discovery table from a netmap, removing
 // stale paths and peers that are no longer present.
-func (m *MagicSock) UpdateNetmap(nm *api.Netmap) {
+func (m *MeshSock) UpdateNetmap(nm *api.Netmap) {
 	if nm == nil {
 		m.mu.Lock()
 		m.peers = make(map[string]PeerInfo)
@@ -792,11 +796,11 @@ func (m *MagicSock) UpdateNetmap(nm *api.Netmap) {
 
 // RefreshEndpoints re-runs LAN enumeration and STUN discovery, immediately
 // notifying endpoint subscribers when the candidate list changes.
-func (m *MagicSock) RefreshEndpoints(ctx context.Context) ([]string, netip.AddrPort, error) {
+func (m *MeshSock) RefreshEndpoints(ctx context.Context) ([]string, netip.AddrPort, error) {
 	return m.discoverAndApply(ctx, true, false)
 }
 
-func (m *MagicSock) refreshLoop(ctx context.Context) {
+func (m *MeshSock) refreshLoop(ctx context.Context) {
 	defer m.wg.Done()
 	checkEvery := m.cfg.LocalCheckInterval
 	if checkEvery > m.cfg.RefreshInterval {
@@ -826,7 +830,7 @@ func (m *MagicSock) refreshLoop(ctx context.Context) {
 	}
 }
 
-func (m *MagicSock) discoverAndApply(ctx context.Context, forceNotify, skipSTUN bool) ([]string, netip.AddrPort, error) {
+func (m *MeshSock) discoverAndApply(ctx context.Context, forceNotify, skipSTUN bool) ([]string, netip.AddrPort, error) {
 	local := m.localEndpoints()
 	m.mu.RLock()
 	mapped := m.mapped
@@ -928,7 +932,7 @@ func (m *MagicSock) discoverAndApply(ctx context.Context, forceNotify, skipSTUN 
 	return append([]string(nil), endpoints...), reflexive, nil
 }
 
-func (m *MagicSock) stunProbe(ctx context.Context, server string) (netip.AddrPort, error) {
+func (m *MeshSock) stunProbe(ctx context.Context, server string) (netip.AddrPort, error) {
 	raddr, err := net.ResolveUDPAddr("udp", server)
 	if err != nil {
 		return netip.AddrPort{}, err
@@ -965,7 +969,7 @@ func (m *MagicSock) stunProbe(ctx context.Context, server string) (netip.AddrPor
 	}
 }
 
-func (m *MagicSock) handleSTUN(packet []byte) bool {
+func (m *MeshSock) handleSTUN(packet []byte) bool {
 	if !nat.LooksLikeBindingResponse(packet) {
 		return false
 	}
@@ -985,7 +989,7 @@ func (m *MagicSock) handleSTUN(packet []byte) bool {
 	return true
 }
 
-func (m *MagicSock) readLoop(ctx context.Context) {
+func (m *MeshSock) readLoop(ctx context.Context) {
 	defer m.wg.Done()
 	buf := make([]byte, 4096)
 	for {
@@ -998,7 +1002,7 @@ func (m *MagicSock) readLoop(ctx context.Context) {
 			if errors.As(err, &ne) && ne.Timeout() {
 				continue
 			}
-			m.log.Debug("magicsock read loop stopped", "error", err)
+			m.log.Debug("meshsock read loop stopped", "error", err)
 			return
 		}
 		if n <= 0 || n > 4096 {
@@ -1015,7 +1019,7 @@ func (m *MagicSock) readLoop(ctx context.Context) {
 	}
 }
 
-func (m *MagicSock) handleWireGuard(packet []byte, from net.Addr) {
+func (m *MeshSock) handleWireGuard(packet []byte, from net.Addr) {
 	fromAP, ok := addrPortFromNetAddr(from)
 	if !ok || len(packet) == 0 {
 		return
@@ -1034,7 +1038,7 @@ func (m *MagicSock) handleWireGuard(packet []byte, from net.Addr) {
 	}
 }
 
-func (m *MagicSock) handleDisco(packet []byte, from net.Addr) bool {
+func (m *MeshSock) handleDisco(packet []byte, from net.Addr) bool {
 	msg, senderPub, err := m.endpoint.Open(packet)
 	if err != nil {
 		return false
@@ -1066,6 +1070,7 @@ func (m *MagicSock) handleDisco(packet []byte, from net.Addr) bool {
 		}
 		m.mu.Unlock()
 		if !known {
+			m.notifyUnknownPeer()
 			return true
 		}
 		reply := disco.Message{
@@ -1105,7 +1110,7 @@ func (m *MagicSock) handleDisco(packet []byte, from net.Addr) bool {
 
 // SendPeerMessage sends an authenticated payload message to a known peer over
 // the currently known candidate endpoints.
-func (m *MagicSock) SendPeerMessage(peerID string, msg disco.Message) error {
+func (m *MeshSock) SendPeerMessage(peerID string, msg disco.Message) error {
 	m.mu.RLock()
 	peer, ok := m.peers[peerID]
 	existing := m.paths[peerID]
@@ -1167,7 +1172,7 @@ func (m *MagicSock) SendPeerMessage(peerID string, msg disco.Message) error {
 
 // ProbePeer sends authenticated Disco Pings to all known endpoints for nodeID
 // (plus extraEndpoints) and returns the first successful direct path.
-func (m *MagicSock) ProbePeer(ctx context.Context, nodeID string, extraEndpoints []string, timeout time.Duration) (*PathState, error) {
+func (m *MeshSock) ProbePeer(ctx context.Context, nodeID string, extraEndpoints []string, timeout time.Duration) (*PathState, error) {
 	m.mu.RLock()
 	peer, ok := m.peers[nodeID]
 	existing := m.paths[nodeID]
@@ -1251,7 +1256,7 @@ func (m *MagicSock) ProbePeer(ctx context.Context, nodeID string, extraEndpoints
 	return &state, nil
 }
 
-func (m *MagicSock) probeEndpoint(ctx context.Context, peerID string, peerPub [32]byte, dst netip.AddrPort) (probeReply, error) {
+func (m *MeshSock) probeEndpoint(ctx context.Context, peerID string, peerPub [32]byte, dst netip.AddrPort) (probeReply, error) {
 	var txRaw [16]byte
 	if _, err := rand.Read(txRaw[:]); err != nil {
 		return probeReply{}, err
@@ -1292,7 +1297,7 @@ func (m *MagicSock) probeEndpoint(ctx context.Context, peerID string, peerPub [3
 	}
 }
 
-func (m *MagicSock) localEndpoints() []string {
+func (m *MeshSock) localEndpoints() []string {
 	m.mu.RLock()
 	local := m.localAddr
 	specific := m.listenSpecific
@@ -1329,6 +1334,11 @@ func (m *MagicSock) localEndpoints() []string {
 					}
 					ip = ip.Unmap()
 					if !ip.Is4() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+						continue
+					}
+					// Do not advertise addresses from shared CGNAT/overlay
+					// ranges on unrelated virtual adapters.
+					if overlayCGNAT.Contains(ip) {
 						continue
 					}
 					set[netip.AddrPortFrom(ip, port).String()] = struct{}{}
@@ -1371,7 +1381,7 @@ func isSpecificHost(addr string) bool {
 
 func skipInterface(name string) bool {
 	n := strings.ToLower(name)
-	for _, prefix := range []string{"fp", "fencepost", "tun", "wg", "tailscale", "docker", "veth", "br-", "virbr", "podman", "cni", "flannel", "calico", "lo"} {
+	for _, prefix := range []string{"fp", "fencepost", "tun", "wg", "docker", "veth", "br-", "virbr", "podman", "cni", "flannel", "calico", "lo"} {
 		if strings.HasPrefix(n, prefix) {
 			return true
 		}
@@ -1446,16 +1456,76 @@ func parseCandidateEndpoints(raw []string) []netip.AddrPort {
 	return out
 }
 
-func endpointPriority(ap netip.AddrPort) int {
-	ip := ap.Addr().Unmap()
-	switch {
-	case ip.IsLoopback():
-		return 0
-	case ip.IsPrivate() || ip.IsLinkLocalUnicast():
-		return 1
-	default:
-		return 2
+func (m *MeshSock) notifyUnknownPeer() {
+	now := m.cfg.Now()
+	m.mu.Lock()
+	cb := m.cfg.OnUnknownPeer
+	if cb == nil || (!m.lastUnknownRefresh.IsZero() && now.Sub(m.lastUnknownRefresh) < 3*time.Second) {
+		m.mu.Unlock()
+		return
 	}
+	m.lastUnknownRefresh = now
+	m.mu.Unlock()
+	go cb()
+}
+
+func localPrivatePrefixes() []netip.Prefix {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []netip.Prefix
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || skipInterface(iface.Name) {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 == nil {
+				continue
+			}
+			ones, bits := ipNet.Mask.Size()
+			if bits != 32 {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(v4)
+			if !ok || addr.IsLoopback() || overlayCGNAT.Contains(addr) {
+				continue
+			}
+			out = append(out, netip.PrefixFrom(addr.Unmap(), ones).Masked())
+		}
+	}
+	return out
+}
+
+func endpointPriorityWithLocal(ap netip.AddrPort, localNets []netip.Prefix) int {
+	ip := ap.Addr().Unmap()
+	if ip.IsLoopback() {
+		return 0
+	}
+	if ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		for _, pfx := range localNets {
+			if pfx.Contains(ip) {
+				return 1
+			}
+		}
+		// Foreign private/link-local IP (e.g. remote K8s pod or Docker CIDR):
+		// rank below reachable public WAN endpoints.
+		return 3
+	}
+	return 2
+}
+
+func endpointPriority(ap netip.AddrPort) int {
+	return endpointPriorityWithLocal(ap, localPrivatePrefixes())
 }
 
 func classifyEndpoint(ip netip.Addr) string {

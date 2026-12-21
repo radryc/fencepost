@@ -9,16 +9,16 @@ import (
 
 const (
 	// DefaultCIDR is the default IPv4 mesh address pool. It sits inside the
-	// RFC 6598 shared address space while avoiding Tailscale's usual range.
+	// RFC 6598 shared address space while avoiding common overlay VPN ranges.
 	DefaultCIDR = "100.120.0.0/13"
 
-	// DefaultMagicDNSIP is the reserved in-mesh resolver address.
-	DefaultMagicDNSIP = "100.120.0.53"
+	// DefaultMeshDNSIP is the reserved in-mesh resolver address.
+	DefaultMeshDNSIP = "100.120.0.53"
 
-	// DefaultDomain is the MagicDNS search domain.
+	// DefaultDomain is the MeshDNS search domain.
 	DefaultDomain = "fp.internal"
 
-	// DefaultListenPort is the default UDP port used by MagicSock.
+	// DefaultListenPort is the default UDP port used by MeshSock.
 	DefaultListenPort = 41820
 
 	// APIVersion is the version of the HTTP wire protocol.
@@ -39,6 +39,7 @@ const (
 	OSFedora  = "fedora"
 	OSK8s     = "k8s"
 	OSLinux   = "linux"
+	OSAndroid = "android"
 )
 
 // Tenant is an isolated account that owns one or more networks.
@@ -63,7 +64,7 @@ type Network struct {
 	CIDR                 string          `json:"cidr"`
 	Domain               string          `json:"domain"`
 	PublicMeshDomain     string          `json:"publicMeshDomain,omitempty"`
-	MagicDNSIP           string          `json:"magicDnsIp,omitempty"`
+	MeshDNSIP            string          `json:"meshDnsIp,omitempty"`
 	NextIPv4Cursor       uint32          `json:"nextIPv4Cursor"`
 	NetmapVersion        uint64          `json:"netmapVersion"`
 	KeyEpoch             uint64          `json:"keyEpoch"`
@@ -135,7 +136,7 @@ type Punch struct {
 	ExpiresAt  time.Time  `json:"expiresAt"`
 }
 
-// DNSRecord is a custom MagicDNS override.
+// DNSRecord is a custom MeshDNS override.
 type DNSRecord struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`
@@ -197,7 +198,7 @@ type Netmap struct {
 	Peers                    []NodeView      `json:"peers"`
 	DNSRecords               []DNSRecord     `json:"dnsRecords,omitempty"`
 	Policy                   json.RawMessage `json:"policy,omitempty"`
-	MagicDNSIP               string          `json:"magicDnsIp"`
+	MeshDNSIP                string          `json:"meshDnsIp"`
 	HeartbeatIntervalSeconds int             `json:"heartbeatIntervalSeconds"`
 	MaxOfflineCacheHours     int             `json:"maxOfflineCacheHours"`
 	NetmapVersion            uint64          `json:"netmapVersion"`
@@ -411,7 +412,7 @@ type WellKnown struct {
 	STUNServers              []string `json:"stunServers"`
 	HeartbeatIntervalSeconds int      `json:"heartbeatIntervalSeconds"`
 	DefaultMaxEndpoints      int      `json:"defaultMaxEndpoints"`
-	MagicDNSIP               string   `json:"magicDnsIp,omitempty"`
+	MeshDNSIP                string   `json:"meshDnsIp,omitempty"`
 	TransparencyKey          string   `json:"transparencyKey,omitempty"`
 	TransparencyURL          string   `json:"transparencyUrl,omitempty"`
 }
@@ -484,7 +485,7 @@ type DeviceAuthPollResponse struct {
 	ExpiresInSeconds int    `json:"expiresInSeconds,omitempty"`
 }
 
-// CreateDNSRecordRequest adds a custom MagicDNS override. Exactly one of
+// CreateDNSRecordRequest adds a custom MeshDNS override. Exactly one of
 // TargetNodeID or TargetIPv4 must be supplied.
 type CreateDNSRecordRequest struct {
 	Name         string `json:"name"`
@@ -492,7 +493,40 @@ type CreateDNSRecordRequest struct {
 	TargetIPv4   string `json:"targetIPv4,omitempty"`
 }
 
-// DNSRecordsResponse lists custom MagicDNS overrides for a network.
+// DNSRecordsResponse lists custom MeshDNS overrides for a network.
 type DNSRecordsResponse struct {
 	Records []DNSRecord `json:"records"`
+}
+
+// MeshDNSEntry describes one effective MeshDNS answer and where it comes from.
+type MeshDNSEntry struct {
+	Name       string `json:"name"`
+	TargetIPv4 string `json:"targetIpv4,omitempty"`
+	TargetIPv6 string `json:"targetIpv6,omitempty"`
+	Wildcard   bool   `json:"wildcard,omitempty"`
+	Source     string `json:"source"` // node | cluster-alias | cluster-internal | custom
+	Detail     string `json:"detail,omitempty"`
+}
+
+// MeshDNSCluster describes a discovered Strata cluster connector.
+type MeshDNSCluster struct {
+	Name              string `json:"name"`
+	IPv4              string `json:"ipv4,omitempty"`
+	ConnectorID       string `json:"connectorId,omitempty"`
+	ConnectorHostname string `json:"connectorHostname,omitempty"`
+	Connectors        int    `json:"connectors,omitempty"`
+}
+
+// MeshDNSResponse explains the effective MeshDNS records and built-in names
+// for a network, including their origin (enrolled node, Strata alias, cluster
+// internal suffix, or custom override).
+type MeshDNSResponse struct {
+	NetworkID        string           `json:"networkId"`
+	Domain           string           `json:"domain"`
+	PublicMeshDomain string           `json:"publicMeshDomain,omitempty"`
+	MeshDNSIP        string           `json:"meshDnsIp,omitempty"`
+	ActiveCluster    string           `json:"activeCluster,omitempty"`
+	Clusters         []MeshDNSCluster `json:"clusters,omitempty"`
+	ServedDomains    []string         `json:"servedDomains,omitempty"`
+	Entries          []MeshDNSEntry   `json:"entries"`
 }

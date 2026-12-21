@@ -125,7 +125,7 @@ func cmdTenantCreate(args []string) error {
 	name := fs.String("name", "", "display name")
 	networkName := fs.String("network-name", "", "name for the default network")
 	cidr := fs.String("cidr", "", "IPv4 address pool (default 100.120.0.0/13)")
-	domain := fs.String("domain", "", "MagicDNS search domain (default fp.internal)")
+	domain := fs.String("domain", "", "MeshDNS search domain (default fp.internal)")
 	publicMeshDomain := fs.String("public-mesh-domain", "", "optional public mesh domain")
 	maxOffline := fs.Int("max-offline-cache-hours", 0, "offline netmap cache validity in hours (1-168)")
 	pos, err := parseInterspersed(fs, args)
@@ -168,7 +168,7 @@ func cmdTenantCreate(args []string) error {
 	fmt.Printf("  Status:      %s\n", t.Status)
 	fmt.Printf("  Endpoint cap: %s\n", limit)
 	fmt.Printf("  Network:     %s (id %s, cidr %s, domain %s)\n", n.Name, n.ID, n.CIDR, n.Domain)
-	fmt.Printf("  MagicDNS IP: %s\n", n.MagicDNSIP)
+	fmt.Printf("  MeshDNS IP: %s\n", n.MeshDNSIP)
 	return nil
 }
 

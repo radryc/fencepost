@@ -1,5 +1,5 @@
 // Package strata discovers Strata cluster connector nodes in a Fencepost
-// netmap and derives the MagicDNS aliases and per-cluster service suffixes used
+// netmap and derives the MeshDNS aliases and per-cluster service suffixes used
 // by the client and connector.
 package strata
 
@@ -31,6 +31,7 @@ var DefaultAliases = []string{
 	"atlas-gateway.strata.local",
 	"grafana.strata.local",
 	"prometheus.strata.local",
+	"fencepost.strata.local",
 	"*.lb.strata.local",
 }
 
@@ -179,14 +180,14 @@ func ResolveActive(nm *api.Netmap, selected string) string {
 	return ""
 }
 
-// DNSData is the set of MagicDNS entries derived from Strata connectors.
+// DNSData is the set of MeshDNS entries derived from Strata connectors.
 type DNSData struct {
 	Active   string
 	Exact    map[string]string // lowercase FQDN -> IPv4
 	Suffixes map[string]string // leading-dot suffix -> IPv4
 }
 
-// DNS builds the Strata MagicDNS aliases and per-cluster service suffixes for
+// DNS builds the Strata MeshDNS aliases and per-cluster service suffixes for
 // the given active cluster selection.
 func DNS(nm *api.Netmap, selected string) DNSData {
 	data := DNSData{Exact: map[string]string{}, Suffixes: map[string]string{}}

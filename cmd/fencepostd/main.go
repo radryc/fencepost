@@ -1,6 +1,6 @@
 // Command fencepostd is the privileged background daemon for Fencepost. In
 // this build it owns local IPC, control-plane heartbeat/netmap maintenance,
-// and the embedded MagicDNS responder; the TUN/WireGuard data plane is the
+// and the embedded MeshDNS responder; the TUN/WireGuard data plane is the
 // next milestone.
 package main
 
@@ -86,8 +86,8 @@ func main() {
 	fs.SetOutput(os.Stderr)
 	stateDir := fs.String("state-dir", "", "state directory (env FENCEPOST_STATE_DIR; default /var/lib/fencepost as root)")
 	ipcSocket := fs.String("ipc-socket", ipc.DefaultSocketPath(), "local IPC socket path (env FENCEPOST_IPC_SOCKET)")
-	dnsListen := fs.String("dns-listen", envOr("FENCEPOST_DNS_LISTEN", "100.120.0.53:53"), "MagicDNS listen address, or 'off' to disable (env FENCEPOST_DNS_LISTEN)")
-	discoListen := fs.String("disco-listen", envOr("FENCEPOST_DISCO_LISTEN", ":41820"), "UDP address for MagicSock/STUN/Disco, or 'off' to disable (env FENCEPOST_DISCO_LISTEN)")
+	dnsListen := fs.String("dns-listen", envOr("FENCEPOST_DNS_LISTEN", "100.120.0.53:53"), "MeshDNS listen address, or 'off' to disable (env FENCEPOST_DNS_LISTEN)")
+	discoListen := fs.String("disco-listen", envOr("FENCEPOST_DISCO_LISTEN", ":41820"), "UDP address for MeshSock/STUN/Disco, or 'off' to disable (env FENCEPOST_DISCO_LISTEN)")
 	stunList := fs.String("stun", envOr("FENCEPOST_STUN_SERVERS", "stun.cloudflare.com:3478,stun.l.google.com:19302"), "comma-separated STUN servers for reflexive discovery (env FENCEPOST_STUN_SERVERS)")
 	tunName := fs.String("tun", envOr("FENCEPOST_TUN", "fp0"), "TUN interface name, or 'off' to disable the WireGuard data plane (env FENCEPOST_TUN)")
 	mtu := fs.Int("mtu", defaultMTU, "tunnel MTU (env FENCEPOST_MTU)")
@@ -109,7 +109,7 @@ func main() {
 	relayPort := fs.Int("relay-port", envIntOr("FENCEPOST_RELAY_PORT", 41823), "TCP/WebSocket port for --relay-peer relay listeners (env FENCEPOST_RELAY_PORT)")
 	relayListen := fs.String("relay-listen", envOr("FENCEPOST_RELAY_LISTEN", ""), "optional TCP listen address for serving /v1/relay/ws from this node (env FENCEPOST_RELAY_LISTEN)")
 	allowRelayPeer := fs.Bool("allow-relay-peer", envBoolOr("FENCEPOST_ALLOW_RELAY_PEER", false), "serve the authenticated relay endpoint on :41823 (or --relay-listen) for other authorized peers (env FENCEPOST_ALLOW_RELAY_PEER)")
-	kernelWG := fs.Bool("kernel-wireguard", envBoolOr("FENCEPOST_KERNEL_WIREGUARD", false), "use the Linux kernel WireGuard fast path via ip/wg instead of userspace wireguard-go (experimental; disables MagicSock UDP discovery/punching) (env FENCEPOST_KERNEL_WIREGUARD)")
+	kernelWG := fs.Bool("kernel-wireguard", envBoolOr("FENCEPOST_KERNEL_WIREGUARD", false), "use the Linux kernel WireGuard fast path via ip/wg instead of userspace wireguard-go (experimental; disables MeshSock UDP discovery/punching) (env FENCEPOST_KERNEL_WIREGUARD)")
 	kernelPort := fs.Int("kernel-listen-port", envIntOr("FENCEPOST_KERNEL_LISTEN_PORT", 41820), "kernel WireGuard UDP listen port for --kernel-wireguard (env FENCEPOST_KERNEL_LISTEN_PORT)")
 	heartbeatStr := fs.String("heartbeat-interval", envOr("FENCEPOST_HEARTBEAT_INTERVAL", ""), "override control-plane heartbeat interval, e.g. 120s (env FENCEPOST_HEARTBEAT_INTERVAL)")
 	showVersion := fs.Bool("version", false, "print version and exit")

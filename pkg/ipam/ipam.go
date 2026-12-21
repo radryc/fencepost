@@ -9,7 +9,7 @@ import (
 
 // Allocator hands out host addresses inside an IPv4 CIDR while skipping the
 // network and broadcast addresses plus any reserved addresses (for example
-// the embedded MagicDNS IP).
+// the embedded MeshDNS IP).
 type Allocator struct {
 	base      uint32
 	broadcast uint32

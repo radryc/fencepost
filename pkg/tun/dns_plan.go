@@ -97,7 +97,7 @@ func PlanDNS(cfg DNSConfig) (DNSPlan, error) {
 		addrs = append(addrs, a)
 	}
 	if len(addrs) == 0 {
-		return DNSPlan{}, errors.New("tun: at least one MagicDNS server address is required")
+		return DNSPlan{}, errors.New("tun: at least one MeshDNS server address is required")
 	}
 
 	domainMap := make(map[string]bool) // fqdn -> routingOnly

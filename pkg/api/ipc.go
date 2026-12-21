@@ -13,7 +13,7 @@ const (
 	IPCCommandDown   = "down"
 
 	// IPCCommandStrataUse updates the active Strata cluster whose connector
-	// receives *.strata.local MagicDNS answers.
+	// receives *.strata.local MeshDNS answers.
 	IPCCommandStrataUse = "strata_use"
 
 	// IPCCommandExitNodeUse selects or clears the exit node ("none") for
@@ -110,7 +110,7 @@ type StrataCluster struct {
 }
 
 // DaemonStatus reports the daemon's current enrollment, control-plane sync,
-// MagicDNS, and data-plane state.
+// MeshDNS, and data-plane state.
 type DaemonStatus struct {
 	Version                  string          `json:"version"`
 	Enrolled                 bool            `json:"enrolled"`
@@ -121,7 +121,7 @@ type DaemonStatus struct {
 	Hostname                 string          `json:"hostname,omitempty"`
 	IPv4                     string          `json:"ipv4,omitempty"`
 	Domain                   string          `json:"domain,omitempty"`
-	MagicDNSIP               string          `json:"magicDnsIp,omitempty"`
+	MeshDNSIP               string          `json:"meshDnsIp,omitempty"`
 	ETag                     string          `json:"etag,omitempty"`
 	NetmapVersion            uint64          `json:"netmapVersion"`
 	PolicyVersion            uint64          `json:"policyVersion"`
@@ -129,6 +129,8 @@ type DaemonStatus struct {
 	Peers                    int             `json:"peers"`
 	PeerList                 []DaemonPeer    `json:"peerList,omitempty"`
 	Connected                bool            `json:"connected"`
+	Ready                    bool            `json:"ready"`
+	ReadyDetail              string          `json:"readyDetail,omitempty"`
 	Revoked                  bool            `json:"revoked,omitempty"`
 	KeyRejected              bool            `json:"keyRejected,omitempty"`
 	CacheExpired             bool            `json:"cacheExpired,omitempty"`

@@ -125,3 +125,87 @@ func TestTransportChunkedRotation(t *testing.T) {
 		t.Fatal("expected unknown peer error")
 	}
 }
+
+func TestTransportRecoversWhenResponderRestarts(t *testing.T) {
+	keyA, keyB := testKeys()
+	var zero [32]byte
+	var ta, tb *Transport
+	ta = NewTransport(keyA, func(_ string, c Chunk) error { return tb.HandleChunk("a", c) }, func(string, [32]byte, uint64) {})
+	tb = NewTransport(keyB, func(_ string, c Chunk) error { return ta.HandleChunk("b", c) }, func(string, [32]byte, uint64) {})
+	ta.SetChunkSize(128)
+	tb.SetChunkSize(128)
+	if err := ta.RegisterPeer("b", keyB, zero, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tb.RegisterPeer("a", keyA, zero, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ta.EnsureRotation("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ta.Rotate("b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, epoch, _ := ta.ActivePSK("b"); epoch != 2 {
+		t.Fatalf("initiator epoch = %d, want 2", epoch)
+	}
+
+	// Simulate the responder daemon restarting: it loses all in-memory PQ
+	// state and comes back at epoch 0, while the initiator still has epoch 2.
+	tb = NewTransport(keyB, func(_ string, c Chunk) error { return ta.HandleChunk("b", c) }, func(string, [32]byte, uint64) {})
+	tb.SetChunkSize(128)
+	if err := tb.RegisterPeer("a", keyA, zero, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Retransmitting the stale epoch-2 commit must trigger a RESET round-trip
+	// and converge both sides on a fresh epoch-1 PSK.
+	if err := ta.EnsureRotation("b"); err != nil {
+		t.Fatal(err)
+	}
+	pskA, epochA, okA := ta.ActivePSK("b")
+	pskB, epochB, okB := tb.ActivePSK("a")
+	if !okA || !okB || epochA != 1 || epochB != 1 || pskA != pskB || pskA == zero {
+		t.Fatalf("after responder restart A=%x/%d B=%x/%d", pskA, epochA, pskB, epochB)
+	}
+}
+
+func TestTransportRecoversWhenInitiatorRestarts(t *testing.T) {
+	keyA, keyB := testKeys()
+	var zero [32]byte
+	var ta, tb *Transport
+	ta = NewTransport(keyA, func(_ string, c Chunk) error { return tb.HandleChunk("a", c) }, func(string, [32]byte, uint64) {})
+	tb = NewTransport(keyB, func(_ string, c Chunk) error { return ta.HandleChunk("b", c) }, func(string, [32]byte, uint64) {})
+	ta.SetChunkSize(128)
+	tb.SetChunkSize(128)
+	if err := ta.RegisterPeer("b", keyB, zero, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tb.RegisterPeer("a", keyA, zero, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ta.EnsureRotation("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ta.Rotate("b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, epoch, _ := tb.ActivePSK("a"); epoch != 2 {
+		t.Fatalf("responder epoch = %d, want 2", epoch)
+	}
+
+	// Simulate the initiator restarting at epoch 0 while the responder still
+	// holds the epoch-2 PSK. Its fresh epoch-1 proposal must reset the peer.
+	ta = NewTransport(keyA, func(_ string, c Chunk) error { return tb.HandleChunk("a", c) }, func(string, [32]byte, uint64) {})
+	ta.SetChunkSize(128)
+	if err := ta.RegisterPeer("b", keyB, zero, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ta.EnsureRotation("b"); err != nil {
+		t.Fatal(err)
+	}
+	pskA, epochA, okA := ta.ActivePSK("b")
+	pskB, epochB, okB := tb.ActivePSK("a")
+	if !okA || !okB || epochA != 1 || epochB != 1 || pskA != pskB || pskA == zero {
+		t.Fatalf("after initiator restart A=%x/%d B=%x/%d", pskA, epochA, pskB, epochB)
+	}
+}

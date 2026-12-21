@@ -28,7 +28,16 @@ const (
 	TypePropose MessageType = "propose"
 	TypeAck     MessageType = "ack"
 	TypeCommit  MessageType = "commit"
+	// TypeReset asks the initiator to discard stale epoch state and start a
+	// fresh rotation from epoch 1 with a zero base PSK. Responders send it
+	// when they detect that their in-memory PSK state no longer matches the
+	// initiator's (for example after either peer restarted).
+	TypeReset MessageType = "reset"
 )
+
+// ErrEpochDesync reports that an incoming PQ message references an epoch the
+// local session cannot apply. Transports respond by resetting and rekeying.
+var ErrEpochDesync = errors.New("pqc: epoch desync")
 
 // Message is one PQ handshake wire message. Confirmation is a key
 // confirmation hash of the candidate PSK so both sides detect tampering or
@@ -111,6 +120,10 @@ func (s *Session) Begin() (*Message, error) {
 	if !s.initiator {
 		return nil, errors.New("pqc: only the initiating side may begin a rotation")
 	}
+	return s.beginLocked()
+}
+
+func (s *Session) beginLocked() (*Message, error) {
 	epoch := s.activeEpoch + 1
 	if s.pending != nil && s.pending.epoch >= epoch {
 		epoch = s.pending.epoch + 1
@@ -128,6 +141,21 @@ func (s *Session) Begin() (*Message, error) {
 		propose: cloneMessage(msg),
 	}
 	return msg, nil
+}
+
+// Reset discards all in-memory PSK and pending rotation state, returning the
+// session to epoch 0 with a zero base PSK.
+func (s *Session) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resetLocked()
+}
+
+func (s *Session) resetLocked() {
+	s.activePSK = [32]byte{}
+	s.activeEpoch = 0
+	s.pending = nil
+	s.lastCommit = 0
 }
 
 // CommitMessage returns the COMMIT message for the current rotation if this
@@ -155,6 +183,12 @@ func (s *Session) Handle(msg Message) (*Message, error) {
 		return s.handleAck(msg)
 	case TypeCommit:
 		return s.handleCommit(msg)
+	case TypeReset:
+		if !s.initiator {
+			return nil, nil
+		}
+		s.resetLocked()
+		return s.beginLocked()
 	default:
 		return nil, fmt.Errorf("pqc: unknown message type %q", msg.Type)
 	}
@@ -171,7 +205,15 @@ func (s *Session) handlePropose(msg Message) (*Message, error) {
 		return cloneMessage(s.pending.ack), nil // retransmission
 	}
 	if msg.Epoch != s.activeEpoch+1 {
-		return nil, fmt.Errorf("pqc: propose epoch %d does not follow active epoch %d", msg.Epoch, s.activeEpoch)
+		// Epoch 1 from an active epoch means the initiator restarted and lost
+		// its in-memory PSK. Drop our stale state and accept the fresh epoch 1
+		// proposal (derived from a zero base PSK). Other gaps are handled by
+		// the transport via a RESET round-trip.
+		if msg.Epoch == 1 && s.activeEpoch > 0 {
+			s.resetLocked()
+		} else {
+			return nil, fmt.Errorf("%w: propose epoch %d does not follow active epoch %d", ErrEpochDesync, msg.Epoch, s.activeEpoch)
+		}
 	}
 	ek, err := mlkem.NewEncapsulationKey768(msg.EncapsulationKey)
 	if err != nil {
@@ -213,7 +255,7 @@ func (s *Session) handleAck(msg Message) (*Message, error) {
 		if s.lastCommit == msg.Epoch && s.pending != nil && s.pending.commit != nil {
 			return cloneMessage(s.pending.commit), nil
 		}
-		return nil, fmt.Errorf("pqc: ack epoch %d does not match pending propose", msg.Epoch)
+		return nil, fmt.Errorf("%w: ack epoch %d does not match pending propose", ErrEpochDesync, msg.Epoch)
 	}
 	p := s.pending
 	shared, err := p.decaps.Decapsulate(msg.Ciphertext)
@@ -258,7 +300,7 @@ func (s *Session) handleCommit(msg Message) (*Message, error) {
 		return nil, nil // duplicate commit is idempotent
 	}
 	if s.pending == nil || s.pending.epoch != msg.Epoch || s.pending.ack == nil {
-		return nil, fmt.Errorf("pqc: commit epoch %d has no pending propose", msg.Epoch)
+		return nil, fmt.Errorf("%w: commit epoch %d has no pending propose", ErrEpochDesync, msg.Epoch)
 	}
 	candidate := s.pending.candidate
 	confirm := confirmationHash(candidate, msg.Epoch)

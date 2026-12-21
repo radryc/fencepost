@@ -27,7 +27,7 @@ type Config struct {
 	Hostname                 string    `yaml:"hostname,omitempty"`
 	IPv4                     string    `yaml:"ipv4,omitempty"`
 	Domain                   string    `yaml:"domain,omitempty"`
-	MagicDNSIP               string    `yaml:"magicDnsIp,omitempty"`
+	MeshDNSIP                string    `yaml:"meshDnsIp,omitempty"`
 	HeartbeatIntervalSeconds int       `yaml:"heartbeatIntervalSeconds,omitempty"`
 	MaxOfflineCacheHours     int       `yaml:"maxOfflineCacheHours,omitempty"`
 	LastETag                 string    `yaml:"lastEtag,omitempty"`
@@ -121,6 +121,9 @@ func LoadCache(path string) (*api.Netmap, error) {
 	var nm api.Netmap
 	if err := json.Unmarshal(raw, &nm); err != nil {
 		return nil, fmt.Errorf("parse netmap cache %s: %w", path, err)
+	}
+	if nm.MeshDNSIP == "" {
+		nm.MeshDNSIP = api.DefaultMeshDNSIP
 	}
 	return &nm, nil
 }

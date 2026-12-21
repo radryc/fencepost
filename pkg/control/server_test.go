@@ -176,7 +176,7 @@ func TestFullMeshLifecycle(t *testing.T) {
 	if err := json.Unmarshal(raw, &created); err != nil {
 		t.Fatal(err)
 	}
-	if created.Tenant.ID != "acme" || created.Tenant.MaxEndpoints != 2 || created.Network.CIDR != api.DefaultCIDR || created.Network.MagicDNSIP != api.DefaultMagicDNSIP {
+	if created.Tenant.ID != "acme" || created.Tenant.MaxEndpoints != 2 || created.Network.CIDR != api.DefaultCIDR || created.Network.MeshDNSIP != api.DefaultMeshDNSIP {
 		t.Fatalf("unexpected tenant/network: %+v %+v", created.Tenant, created.Network)
 	}
 
@@ -265,7 +265,7 @@ func TestFullMeshLifecycle(t *testing.T) {
 	if nmA.Self.IPv4 != "100.120.0.1" || len(nmA.Peers) != 1 || nmA.Peers[0].ID != idB.NodeID {
 		t.Fatalf("netmap A = self %+v peers %+v", nmA.Self, nmA.Peers)
 	}
-	if nmA.MagicDNSIP != api.DefaultMagicDNSIP || nmA.Network.Domain != api.DefaultDomain || nmA.HeartbeatIntervalSeconds != 120 {
+	if nmA.MeshDNSIP != api.DefaultMeshDNSIP || nmA.Network.Domain != api.DefaultDomain || nmA.HeartbeatIntervalSeconds != 120 {
 		t.Fatalf("netmap A metadata: %+v", nmA)
 	}
 	if etagA == "" || nmA.ETag != etagA {
@@ -407,7 +407,7 @@ func TestFullMeshLifecycle(t *testing.T) {
 		t.Fatalf("unknown group policy = %d %s, want 400", status, raw)
 	}
 
-	// Custom MagicDNS overrides: CRUD, validation, and netmap delivery.
+	// Custom MeshDNS overrides: CRUD, validation, and netmap delivery.
 	status, raw = h.admin(http.MethodPost, "/v1/tenants/acme/networks/default/dns-records", h.token, map[string]any{
 		"name": "Guardian.FP.Internal.", "targetNodeId": idB.NodeID,
 	})
@@ -442,6 +442,38 @@ func TestFullMeshLifecycle(t *testing.T) {
 	}
 	if len(recList.Records) != 1 || recList.Records[0].ID != dnsRec.ID {
 		t.Fatalf("dns record list = %+v", recList)
+	}
+	status, raw = h.admin(http.MethodGet, "/v1/tenants/acme/networks/default/meshdns", h.token, nil)
+	if status != 200 {
+		t.Fatalf("get meshdns = %d %s", status, raw)
+	}
+	var meshDNS api.MeshDNSResponse
+	if err := json.Unmarshal(raw, &meshDNS); err != nil {
+		t.Fatal(err)
+	}
+	if meshDNS.NetworkID != "default" || len(meshDNS.Entries) == 0 {
+		t.Fatalf("meshdns response = %+v", meshDNS)
+	}
+	foundCustom, foundNode := false, false
+	for _, e := range meshDNS.Entries {
+		if e.Name == "guardian.fp.internal" && e.Source == "custom" && e.TargetIPv4 == respB.IPv4 {
+			foundCustom = true
+		}
+		if e.Source == "node" && e.TargetIPv4 == respA.IPv4 {
+			foundNode = true
+		}
+	}
+	if !foundCustom || !foundNode {
+		t.Fatalf("meshdns entries missing custom=%v node=%v: %+v", foundCustom, foundNode, meshDNS.Entries)
+	}
+	foundStrataDomain := false
+	for _, d := range meshDNS.ServedDomains {
+		if d == "strata.local" {
+			foundStrataDomain = true
+		}
+	}
+	if !foundStrataDomain {
+		t.Fatalf("meshdns servedDomains = %v, want strata.local", meshDNS.ServedDomains)
 	}
 	nmA3b, etagA4b, err := cA.GetMap(ctx, "acme", idA.NodeID, etagA4)
 	if err != nil || nmA3b == nil {
@@ -815,5 +847,41 @@ func TestAuthKeyEnrollmentAndValidation(t *testing.T) {
 	status, raw = h.postRaw("/v1/nodes/register", unknown)
 	if status != http.StatusForbidden {
 		t.Fatalf("unknown invite status = %d %s", status, raw)
+	}
+}
+
+func TestClientDeleteNodeSelfDeregister(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	status, raw := h.admin(http.MethodPost, "/v1/admin/tenants", h.token, map[string]any{"slug": "dereg", "maxEndpoints": 2})
+	if status != http.StatusCreated {
+		t.Fatalf("create tenant = %d %s", status, raw)
+	}
+	status, raw = h.admin(http.MethodPost, "/v1/tenants/dereg/invites", h.token, map[string]any{"maxUses": 2})
+	if status != http.StatusCreated {
+		t.Fatalf("create invite = %d %s", status, raw)
+	}
+	var inv api.InviteCreated
+	if err := json.Unmarshal(raw, &inv); err != nil {
+		t.Fatal(err)
+	}
+	id := newIdentity(t)
+	c := client.New(h.ts.URL, id)
+	req := regReq(id, "win-laptop", api.OSWindows, nil)
+	req.InviteToken = inv.Token
+	if _, err := c.Register(ctx, req); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := c.DeleteNode(ctx, "dereg", id.NodeID); err != nil {
+		t.Fatalf("DeleteNode: %v", err)
+	}
+	// Second delete should fail with node_not_found (401/404).
+	if err := c.DeleteNode(ctx, "dereg", id.NodeID); err == nil {
+		t.Fatal("expected error deleting already-removed node")
+	} else {
+		var apiErr *api.Error
+		if !errors.As(err, &apiErr) || (apiErr.Status != http.StatusNotFound && apiErr.Code != "node_not_found") {
+			t.Fatalf("expected 404/node_not_found on second delete, got %v", err)
+		}
 	}
 }

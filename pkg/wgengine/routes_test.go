@@ -16,11 +16,11 @@ func TestEngineSubnetRoutesAndExitNodeAllowedIPs(t *testing.T) {
 	sockB := startSock(t, "route-b", idB)
 	tunA := newFakeTUN("fp0", 1280)
 	tunB := newFakeTUN("fp0", 1280)
-	engA, err := NewEngine(EngineConfig{NodeID: "route-a", NodeKey: idA.NodeKey(), Magic: sockA, Tun: tunA, Logger: quietLog()})
+	engA, err := NewEngine(EngineConfig{NodeID: "route-a", NodeKey: idA.NodeKey(), MeshSock: sockA, Tun: tunA, Logger: quietLog()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	engB, err := NewEngine(EngineConfig{NodeID: "route-b", NodeKey: idB.NodeKey(), Magic: sockB, Tun: tunB, Logger: quietLog()})
+	engB, err := NewEngine(EngineConfig{NodeID: "route-b", NodeKey: idB.NodeKey(), MeshSock: sockB, Tun: tunB, Logger: quietLog()})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,4 @@
-package magicdns
+package meshdns
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -434,5 +435,64 @@ func TestServeUDPAndTCP(t *testing.T) {
 	cancel2()
 	if err := <-tcpDone; err != nil {
 		t.Fatalf("ServeTCP returned: %v", err)
+	}
+}
+
+func TestEntriesSources(t *testing.T) {
+	nm := &api.Netmap{
+		Network: api.NetworkInfo{
+			ID:               "default",
+			Domain:           api.DefaultDomain,
+			PublicMeshDomain: "mesh.example.test",
+		},
+		Self: api.NodeView{ID: "n1", Hostname: "Laptop", IPv4: "100.120.0.10", IPv6: "fd46:706f:7374::a"},
+		Peers: []api.NodeView{
+			{ID: "c1", Hostname: "connector-strata-dev", IPv4: "100.120.0.20", OS: api.OSK8s, ClusterName: "strata-dev", Tags: []string{"tag:strata-cluster"}},
+		},
+		DNSRecords: []api.DNSRecord{
+			{ID: "r1", Name: "fixed.fp.internal", TargetIPv4: "100.120.0.99"},
+		},
+	}
+	entries := Entries(nm, "")
+	if len(entries) == 0 {
+		t.Fatal("expected entries")
+	}
+	if entries[0].Source != EntrySourceClusterAlias {
+		t.Fatalf("first entry source = %q (%q), want cluster-alias", entries[0].Source, entries[0].Name)
+	}
+	byName := make(map[string]Entry, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+	alias, ok := byName["guardian.strata.local"]
+	if !ok || alias.Source != EntrySourceClusterAlias || alias.TargetIPv4 != "100.120.0.20" || !strings.Contains(alias.Detail, "strata-dev") || !strings.Contains(alias.Detail, "connector-strata-dev") {
+		t.Fatalf("guardian alias entry = %+v (ok=%v)", alias, ok)
+	}
+	wildcard, ok := byName["*.lb.strata.local"]
+	if !ok || !wildcard.Wildcard || wildcard.Source != EntrySourceClusterAlias || wildcard.TargetIPv4 != "100.120.0.20" {
+		t.Fatalf("wildcard alias entry = %+v (ok=%v)", wildcard, ok)
+	}
+	internal, ok := byName["strata-dev.strata.internal"]
+	if !ok || internal.Source != EntrySourceClusterInternal || internal.TargetIPv4 != "100.120.0.20" {
+		t.Fatalf("internal entry = %+v (ok=%v)", internal, ok)
+	}
+	internalWildcard, ok := byName["*.strata-dev.strata.internal"]
+	if !ok || !internalWildcard.Wildcard || internalWildcard.Source != EntrySourceClusterInternal {
+		t.Fatalf("internal wildcard entry = %+v (ok=%v)", internalWildcard, ok)
+	}
+	laptop, ok := byName["laptop.fp.internal"]
+	if !ok || laptop.Source != EntrySourceNode || laptop.TargetIPv4 != "100.120.0.10" || laptop.TargetIPv6 != "fd46:706f:7374::a" {
+		t.Fatalf("node entry = %+v (ok=%v)", laptop, ok)
+	}
+	public, ok := byName["laptop.mesh.example.test"]
+	if !ok || public.Source != EntrySourceNode || public.TargetIPv4 != "100.120.0.10" {
+		t.Fatalf("public node entry = %+v (ok=%v)", public, ok)
+	}
+	custom, ok := byName["fixed.fp.internal"]
+	if !ok || custom.Source != EntrySourceCustom || custom.TargetIPv4 != "100.120.0.99" {
+		t.Fatalf("custom entry = %+v (ok=%v)", custom, ok)
+	}
+	if got := Entries(nil, ""); got == nil || len(got) != 0 {
+		t.Fatalf("nil netmap entries = %#v, want empty slice", got)
 	}
 }

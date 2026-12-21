@@ -59,11 +59,11 @@ func printDaemonStatus(st *api.DaemonStatus, asJSON bool) {
 	fmt.Printf("  Tenant:         %s (network %s)\n", st.TenantID, st.NetworkID)
 	fmt.Printf("  Node:           %s (%s)\n", st.Hostname, st.NodeID)
 	fmt.Printf("  IPv4:           %s\n", st.IPv4)
-	dns := st.MagicDNSIP
+	dns := st.MeshDNSIP
 	if dns == "" {
 		dns = "(unknown)"
 	}
-	fmt.Printf("  MagicDNS:       %s, domain %s", dns, st.Domain)
+	fmt.Printf("  MeshDNS:       %s, domain %s", dns, st.Domain)
 	if st.DNSRunning {
 		fmt.Printf(" (listening on %s)\n", st.DNSListenAddr)
 	} else if st.DNSLastError != "" {
@@ -169,6 +169,9 @@ func daemonConnectionPhrase(st *api.DaemonStatus) string {
 		return "key rejected"
 	}
 	if st.Connected {
+		if detail := strings.TrimSpace(st.ReadyDetail); detail != "" {
+			return "connecting (" + detail + ")"
+		}
 		return "connected"
 	}
 	return "disconnected"

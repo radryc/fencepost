@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -31,7 +30,7 @@ func TestDaemonExitNodeSelectionAndAdvertisedRoutes(t *testing.T) {
 	}
 
 	opts := meshOptions(dir)
-	opts.SocketPath = filepath.Join(t.TempDir(), "fencepostd.sock")
+	opts.SocketPath = testIPCSocket(t)
 	opts.Logger = quietLogger()
 	opts.PQRotationInterval = -1
 	d, err := New(opts)

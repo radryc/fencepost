@@ -82,7 +82,7 @@ func (m *Memory) CreateTenant(_ context.Context, t *api.Tenant, n *api.Network) 
 	if n.ID == "" {
 		return api.ErrBadRequest("invalid_request", "network id is required")
 	}
-	if _, err := ipam.New(n.CIDR, n.MagicDNSIP); err != nil {
+	if _, err := ipam.New(n.CIDR, n.MeshDNSIP); err != nil {
 		return api.ErrBadRequest("invalid_cidr", "%s", err.Error())
 	}
 	m.mu.Lock()
@@ -502,7 +502,7 @@ func (m *Memory) RegisterNode(_ context.Context, req RegisterNodeRequest) (*Regi
 		return nil, api.QuotaExceededError(t.ID, used, limit)
 	}
 
-	alloc, err := ipam.New(net.CIDR, net.MagicDNSIP)
+	alloc, err := ipam.New(net.CIDR, net.MeshDNSIP)
 	if err != nil {
 		return nil, api.NewError(http.StatusInternalServerError, "internal_error", "network CIDR is invalid: %v", err)
 	}

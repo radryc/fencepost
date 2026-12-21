@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +34,9 @@ func (r *daemonKernelRunner) joined() string {
 }
 
 func TestDaemonKernelWireGuardFastPathWiring(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("kernel WireGuard fast path is Linux-only")
+	}
 	controlURL, _, token := startControl(t, 3)
 	dir := t.TempDir()
 	enrollNode(t, controlURL, token, dir, "kernel-node")

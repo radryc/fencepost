@@ -19,7 +19,7 @@ func cmdLogin(args []string) error {
 	fs := newFlagSet("login")
 	stateDir := fs.String("state-dir", "", "state directory")
 	controlURLFlag := fs.String("control-url", "", "control plane API base URL")
-	hostnameFlag := fs.String("hostname", "", "override MagicDNS hostname")
+	hostnameFlag := fs.String("hostname", "", "override MeshDNS hostname")
 	ipcSocket := fs.String("ipc-socket", "", "fencepostd IPC socket path")
 	timeout := fs.Duration("timeout", 5*time.Minute, "maximum time to wait for browser approval")
 	pos, err := parseInterspersed(fs, args)
@@ -68,8 +68,8 @@ func cmdLogin(args []string) error {
 		if wk.Domain != "" && cfg.Domain == "" {
 			cfg.Domain = wk.Domain
 		}
-		if wk.MagicDNSIP != "" && cfg.MagicDNSIP == "" {
-			cfg.MagicDNSIP = wk.MagicDNSIP
+		if wk.MeshDNSIP != "" && cfg.MeshDNSIP == "" {
+			cfg.MeshDNSIP = wk.MeshDNSIP
 		}
 	}
 

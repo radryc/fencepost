@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +13,7 @@ import (
 
 func startTestDaemon(t *testing.T, opts Options) (string, func() error) {
 	t.Helper()
-	opts.SocketPath = filepath.Join(t.TempDir(), "fencepostd.sock")
+	opts.SocketPath = testIPCSocket(t)
 	if opts.DNSListen == "" {
 		opts.DNSListen = "off"
 	}
@@ -114,7 +113,7 @@ func TestDaemonMeshPingAndPunchInitiation(t *testing.T) {
 	sockA, stopA := startTestDaemon(t, meshOptions(dirA))
 	sockB, stopB := startTestDaemon(t, meshOptions(dirB))
 
-	// Wait until both daemons have started MagicSock, published endpoints to
+	// Wait until both daemons have started MeshSock, published endpoints to
 	// the control plane, and learned the peer's endpoints from the netmap.
 	waitFor(t, "both daemons mesh-ready with peer endpoints", func() bool {
 		stA := daemonReady(sockA)

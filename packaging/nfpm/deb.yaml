@@ -5,7 +5,7 @@ version: 0.1.0
 section: net
 priority: optional
 maintainer: Fencepost Maintainers
-description: Fencepost peer-to-peer mesh VPN and MagicDNS client/control plane.
+description: Fencepost peer-to-peer mesh VPN and MeshDNS client/control plane.
 license: Apache-2.0
 contents:
   - src: ./bin/fencepost

@@ -13,6 +13,7 @@ func TestDaemonIPCEnroll(t *testing.T) {
 	controlURL, _, token := startControl(t, 3)
 	dir := t.TempDir()
 	opts := meshOptions(dir)
+	opts.DNSListen = "127.0.0.1:0"
 	opts.PQRotationInterval = -1
 	sock, stop := startTestDaemon(t, opts)
 	defer stop()
@@ -29,6 +30,9 @@ func TestDaemonIPCEnroll(t *testing.T) {
 	}
 	if !resp.Status.Enrolled || resp.Status.TenantID != "acme" || resp.Status.Hostname != "daemon-joined" {
 		t.Fatalf("status after enroll = %+v", resp.Status)
+	}
+	if !resp.Status.DNSRunning {
+		t.Fatalf("expected MeshDNS running immediately after enroll, got %+v", resp.Status)
 	}
 	waitFor(t, "enrolled daemon connected", func() bool {
 		st := tryIPCStatus(sock)

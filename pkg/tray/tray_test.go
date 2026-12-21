@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -104,5 +105,147 @@ func TestFormatEventAndAction(t *testing.T) {
 	n := NotifierFunc(func(_ context.Context, _, _, _ string) error { return nil })
 	if err := n.Notify(context.Background(), "t", "b", "status"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMonitorSeedCursorSkipsHistoricalEvents(t *testing.T) {
+	events := []api.DaemonEvent{
+		{Seq: 1, Type: api.DaemonEventConnected, Message: "old", Action: "status"},
+		{Seq: 2, Type: api.DaemonEventDisconnected, Message: "old2", Action: "status"},
+	}
+	src := &sliceSource{events: events}
+	notified := 0
+	m := &Monitor{
+		Source: src,
+		Notifier: NotifierFunc(func(_ context.Context, _, _, _ string) error {
+			notified++
+			return nil
+		}),
+	}
+	if err := m.SeedCursor(context.Background()); err != nil {
+		t.Fatalf("SeedCursor: %v", err)
+	}
+	if notified != 0 || m.Cursor != 2 {
+		t.Fatalf("after SeedCursor: notified=%d cursor=%d, want 0/2", notified, m.Cursor)
+	}
+	// New event after seeding is delivered.
+	src.events = append(src.events, api.DaemonEvent{Seq: 3, Type: api.DaemonEventConnected, Message: "new", Action: "status"})
+	n, err := m.Poll(context.Background())
+	if err != nil || n != 1 || notified != 1 || m.Cursor != 3 {
+		t.Fatalf("after Poll: n=%d err=%v notified=%d cursor=%d", n, err, notified, m.Cursor)
+	}
+}
+
+func TestSummarizeStatus(t *testing.T) {
+	// Offline.
+	snap := SummarizeStatus(nil, errors.New("pipe missing"))
+	if snap.State != StateOffline || !strings.Contains(snap.Tooltip, "offline") {
+		t.Fatalf("offline = %+v", snap)
+	}
+
+	// Not enrolled.
+	snap = SummarizeStatus(&api.DaemonStatus{Enrolled: false}, nil)
+	if snap.State != StateNotEnrolled || !strings.Contains(snap.Tooltip, "Not enrolled") {
+		t.Fatalf("not enrolled = %+v", snap)
+	}
+
+	// Error states.
+	for name, st := range map[string]*api.DaemonStatus{
+		"revoked":      {Enrolled: true, Revoked: true},
+		"key_rejected": {Enrolled: true, KeyRejected: true},
+		"cache_exp":    {Enrolled: true, CacheExpired: true},
+	} {
+		snap = SummarizeStatus(st, nil)
+		if snap.State != StateError {
+			t.Fatalf("%s state = %v, want StateError", name, snap.State)
+		}
+	}
+
+	// Connected with cluster and TUN details (1 peer singular).
+	snap = SummarizeStatus(&api.DaemonStatus{
+		Enrolled:        true,
+		Connected:       true,
+		IPv4:            "100.120.0.2",
+		Peers:           1,
+		ActiveCluster:   "strata-dev",
+		DataPlaneActive: true,
+		TUNInterface:    "fp0",
+	}, nil)
+	if snap.State != StateConnected {
+		t.Fatalf("connected state = %v", snap.State)
+	}
+	if snap.Tooltip != "Fencepost: Connected (100.120.0.2) — 1 peer" {
+		t.Fatalf("connected tooltip = %q", snap.Tooltip)
+	}
+	if snap.Detail != "1 peer | Cluster: strata-dev | TUN fp0" {
+		t.Fatalf("connected detail = %q", snap.Detail)
+	}
+
+	// Connected tooltip truncation at 127 runes.
+	snap = SummarizeStatus(&api.DaemonStatus{
+		Enrolled:  true,
+		Connected: true,
+		IPv4:      strings.Repeat("1", 140),
+		Peers:     3,
+	}, nil)
+	if len([]rune(snap.Tooltip)) > 127 {
+		t.Fatalf("tooltip rune length = %d, want <= 127", len([]rune(snap.Tooltip)))
+	}
+	if !strings.HasSuffix(snap.Tooltip, "...") {
+		t.Fatalf("expected truncated tooltip suffix, got %q", snap.Tooltip)
+	}
+
+	// Disconnected with and without LastError.
+	snap = SummarizeStatus(&api.DaemonStatus{Enrolled: true, Connected: false, IPv4: "100.120.0.2"}, nil)
+	if snap.State != StateDisconnected || snap.Detail != "Tunnel stopped" {
+		t.Fatalf("disconnected default = %+v", snap)
+	}
+	snap = SummarizeStatus(&api.DaemonStatus{Enrolled: true, Connected: false, LastError: "dial timeout"}, nil)
+	if snap.State != StateDisconnected || snap.Detail != "dial timeout" {
+		t.Fatalf("disconnected error = %+v", snap)
+	}
+
+	// Connecting when ReadyDetail is set.
+	snap = SummarizeStatus(&api.DaemonStatus{Enrolled: true, Connected: true, ReadyDetail: "starting MeshDNS"}, nil)
+	if snap.State != StateConnecting || !strings.Contains(snap.Tooltip, "Connecting") || snap.Detail != "starting MeshDNS" {
+		t.Fatalf("connecting ReadyDetail = %+v", snap)
+	}
+
+	// Connecting when active Strata connector has no live path yet.
+	snap = SummarizeStatus(&api.DaemonStatus{
+		Enrolled:       true,
+		Connected:      true,
+		ActiveCluster:  "strata-dev",
+		StrataClusters: []api.StrataCluster{{Name: "strata-dev", ConnectorID: "conn-1"}},
+		PeerList:       []api.DaemonPeer{{ID: "conn-1", Path: "none"}},
+	}, nil)
+	if snap.State != StateConnecting || !strings.Contains(snap.Detail, "strata-dev") {
+		t.Fatalf("connecting connector path=none = %+v", snap)
+	}
+
+	// Connected once active connector has a live path.
+	snap = SummarizeStatus(&api.DaemonStatus{
+		Enrolled:       true,
+		Connected:      true,
+		ActiveCluster:  "strata-dev",
+		StrataClusters: []api.StrataCluster{{Name: "strata-dev", ConnectorID: "conn-1"}},
+		PeerList:       []api.DaemonPeer{{ID: "conn-1", Path: "wan"}},
+	}, nil)
+	if snap.State != StateConnected {
+		t.Fatalf("connected connector path=wan = %+v", snap)
+	}
+
+	// Mixed online/offline peers reports exact online fraction.
+	snap = SummarizeStatus(&api.DaemonStatus{
+		Enrolled:  true,
+		Connected: true,
+		Peers:     2,
+		PeerList: []api.DaemonPeer{
+			{ID: "conn-1", Path: "wan"},
+			{ID: "ghost-1", Path: "none"},
+		},
+	}, nil)
+	if snap.State != StateConnected || !strings.Contains(snap.Tooltip, "1/2 peers online") || !strings.Contains(snap.Detail, "1/2 peers online") {
+		t.Fatalf("mixed peer count = %+v", snap)
 	}
 }

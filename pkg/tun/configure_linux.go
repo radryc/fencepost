@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && !android
 
 package tun
 
@@ -12,7 +12,7 @@ import (
 )
 
 var virtualLinkPrefixes = []string{
-	"fp", "fencepost", "tun", "wg", "tailscale", "docker", "veth",
+	"fp", "fencepost", "tun", "wg", "docker", "veth",
 	"br-", "virbr", "podman", "cni", "flannel", "calico", "lo",
 }
 

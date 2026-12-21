@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Fencepost</string>
+    <string name="vpn_tile_label">Fencepost VPN</string>
+    <string name="vpn_service_subtype">Mesh VPN tunnel and embedded MeshDNS service</string>
+    <string name="notification_channel_name">Fencepost VPN</string>
+</resources>

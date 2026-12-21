@@ -192,7 +192,7 @@ func cmdStrataUse(args []string) error {
 		}
 	}
 	// Daemon is not running: persist the preference in config.yaml so the
-	// next daemon start applies it to MagicDNS.
+	// next daemon start applies it to MeshDNS.
 	paths := client.Paths(client.ResolveStateDir(*stateDir))
 	cfg, err := client.LoadConfig(paths.ConfigPath)
 	if err != nil {

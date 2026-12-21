@@ -45,7 +45,7 @@ type Config struct {
 	PlatformAdmins       []string
 	DefaultMaxEndpoints  int
 	DefaultCIDR          string
-	DefaultMagicDNSIP    string
+	DefaultMeshDNSIP     string
 	HeartbeatInterval    time.Duration
 	MaxOfflineCacheHours int
 	STUNServers          []string
@@ -63,7 +63,7 @@ func DefaultConfig() Config {
 		MonoFSPath:           "/var/lib/fencepost/control.monofs.json",
 		DefaultMaxEndpoints:  25,
 		DefaultCIDR:          api.DefaultCIDR,
-		DefaultMagicDNSIP:    api.DefaultMagicDNSIP,
+		DefaultMeshDNSIP:     api.DefaultMeshDNSIP,
 		HeartbeatInterval:    120 * time.Second,
 		MaxOfflineCacheHours: 24,
 		STUNServers:          append([]string(nil), DefaultSTUNServers...),
@@ -102,7 +102,7 @@ func ParseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 		cfg.PlatformAdmins = splitList(v)
 	}
 	cfg.DefaultCIDR = envOr(getenv, "FENCEPOST_CIDR", cfg.DefaultCIDR)
-	cfg.DefaultMagicDNSIP = envOr(getenv, "FENCEPOST_MAGIC_DNS_IP", cfg.DefaultMagicDNSIP)
+	cfg.DefaultMeshDNSIP = envOr(getenv, "FENCEPOST_MESH_DNS_IP", cfg.DefaultMeshDNSIP)
 	cfg.MeshDomain = getenv("FENCEPOST_MESH_DOMAIN")
 
 	var err error
@@ -157,7 +157,7 @@ func ParseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 	fs.StringVar(&cfg.MonoFSPath, "monofs-path", cfg.MonoFSPath, "MonoFS database file when --store=monofs (env FENCEPOST_MONOFS_PATH)")
 	fs.IntVar(&cfg.DefaultMaxEndpoints, "default-max-endpoints", cfg.DefaultMaxEndpoints, "default tenant endpoint quota; -1 unlimited (env FENCEPOST_DEFAULT_MAX_ENDPOINTS)")
 	fs.StringVar(&cfg.DefaultCIDR, "cidr", cfg.DefaultCIDR, "default mesh IPv4 CIDR for new tenants (env FENCEPOST_CIDR)")
-	fs.StringVar(&cfg.DefaultMagicDNSIP, "magic-dns-ip", cfg.DefaultMagicDNSIP, "reserved embedded MagicDNS IP (env FENCEPOST_MAGIC_DNS_IP)")
+	fs.StringVar(&cfg.DefaultMeshDNSIP, "mesh-dns-ip", cfg.DefaultMeshDNSIP, "reserved embedded MeshDNS IP (env FENCEPOST_MESH_DNS_IP)")
 	fs.Var(&durationValue{dst: &cfg.HeartbeatInterval}, "heartbeat-interval", "idle heartbeat interval, e.g. 120s (env FENCEPOST_HEARTBEAT_INTERVAL)")
 	fs.IntVar(&cfg.MaxOfflineCacheHours, "max-offline-cache-hours", cfg.MaxOfflineCacheHours, "default offline netmap cache lifetime in hours (env FENCEPOST_MAX_OFFLINE_CACHE_HOURS)")
 	fs.StringVar(&stunFlag, "stun", stunFlag, "comma-separated STUN servers returned by discovery (env FENCEPOST_STUN_SERVERS)")
@@ -199,7 +199,7 @@ func (c *Config) Validate() error {
 			c.FirebaseJWKSURL = defaultFirebaseJWKSURL
 		}
 	case "oidc":
-		c.OIDCIssuer = strings.TrimRight(strings.TrimSpace(c.OIDCIssuer), "/")
+		c.OIDCIssuer = strings.TrimSpace(c.OIDCIssuer)
 		c.OIDCAudience = strings.TrimSpace(c.OIDCAudience)
 		if c.OIDCIssuer == "" {
 			return fmt.Errorf("--oidc-issuer is required when --auth-mode=oidc")
@@ -266,16 +266,16 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("invalid STUN server %q: %w", s, err)
 		}
 	}
-	alloc, err := ipam.New(c.DefaultCIDR, c.DefaultMagicDNSIP)
+	alloc, err := ipam.New(c.DefaultCIDR, c.DefaultMeshDNSIP)
 	if err != nil {
-		return fmt.Errorf("--cidr/--magic-dns-ip: %w", err)
+		return fmt.Errorf("--cidr/--mesh-dns-ip: %w", err)
 	}
-	dnsIP, err := netip.ParseAddr(c.DefaultMagicDNSIP)
+	dnsIP, err := netip.ParseAddr(c.DefaultMeshDNSIP)
 	if err != nil || !dnsIP.Is4() {
-		return fmt.Errorf("--magic-dns-ip %q must be an IPv4 address", c.DefaultMagicDNSIP)
+		return fmt.Errorf("--mesh-dns-ip %q must be an IPv4 address", c.DefaultMeshDNSIP)
 	}
 	if !alloc.Contains(dnsIP) {
-		return fmt.Errorf("--magic-dns-ip %s must lie inside --cidr %s", c.DefaultMagicDNSIP, c.DefaultCIDR)
+		return fmt.Errorf("--mesh-dns-ip %s must lie inside --cidr %s", c.DefaultMeshDNSIP, c.DefaultCIDR)
 	}
 	return nil
 }

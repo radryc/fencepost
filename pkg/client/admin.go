@@ -238,7 +238,7 @@ func (a *AdminClient) PutPolicy(ctx context.Context, tenantID, networkID string,
 	return &out, nil
 }
 
-// ListDNSRecords lists custom MagicDNS overrides for a network.
+// ListDNSRecords lists custom MeshDNS overrides for a network.
 func (a *AdminClient) ListDNSRecords(ctx context.Context, tenantID, networkID string) ([]api.DNSRecord, error) {
 	var out api.DNSRecordsResponse
 	if err := a.do(ctx, http.MethodGet, "/v1/tenants/"+url.PathEscape(tenantID)+"/networks/"+url.PathEscape(networkID)+"/dns-records", nil, &out); err != nil {
@@ -247,7 +247,7 @@ func (a *AdminClient) ListDNSRecords(ctx context.Context, tenantID, networkID st
 	return out.Records, nil
 }
 
-// CreateDNSRecord adds a custom MagicDNS override.
+// CreateDNSRecord adds a custom MeshDNS override.
 func (a *AdminClient) CreateDNSRecord(ctx context.Context, tenantID, networkID string, req api.CreateDNSRecordRequest) (*api.DNSRecord, error) {
 	var out api.DNSRecord
 	if err := a.do(ctx, http.MethodPost, "/v1/tenants/"+url.PathEscape(tenantID)+"/networks/"+url.PathEscape(networkID)+"/dns-records", req, &out); err != nil {
@@ -256,7 +256,7 @@ func (a *AdminClient) CreateDNSRecord(ctx context.Context, tenantID, networkID s
 	return &out, nil
 }
 
-// DeleteDNSRecord removes a custom MagicDNS override.
+// DeleteDNSRecord removes a custom MeshDNS override.
 func (a *AdminClient) DeleteDNSRecord(ctx context.Context, tenantID, networkID, recordID string) error {
 	return a.do(ctx, http.MethodDelete, "/v1/tenants/"+url.PathEscape(tenantID)+"/networks/"+url.PathEscape(networkID)+"/dns-records/"+url.PathEscape(recordID), nil, nil)
 }

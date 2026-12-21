@@ -75,7 +75,11 @@ for plat in $PLATFORMS; do
   [ "$os" = "windows" ] && ext=".exe"
   for cmd in $COMMANDS; do
     echo "building $cmd for $os/$arch"
-    CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" \
+    cmd_ldflags="$LDFLAGS"
+    if [ "$os" = "windows" ] && [ "$cmd" = "fencepost-tray" ]; then
+      cmd_ldflags="$LDFLAGS -H=windowsgui"
+    fi
+    CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$cmd_ldflags" \
       -o "$dir/$cmd$ext" "./cmd/$cmd"
   done
   if [ "$os" = "windows" ]; then

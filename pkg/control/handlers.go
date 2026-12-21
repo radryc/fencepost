@@ -20,8 +20,10 @@ import (
 	"github.com/radryc/fencepost/pkg/auth"
 	"github.com/radryc/fencepost/pkg/ipam"
 	"github.com/radryc/fencepost/pkg/keys"
+	"github.com/radryc/fencepost/pkg/meshdns"
 	"github.com/radryc/fencepost/pkg/policy"
 	"github.com/radryc/fencepost/pkg/store"
+	"github.com/radryc/fencepost/pkg/strata"
 	"github.com/radryc/fencepost/pkg/transparency"
 	"github.com/radryc/fencepost/pkg/version"
 )
@@ -325,7 +327,8 @@ func newUserCode() (string, error) {
 }
 
 func defaultPolicyJSON() json.RawMessage {
-	return json.RawMessage(`{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]}`)
+	aliases, _ := json.Marshal(strata.DefaultAliases)
+	return json.RawMessage(`{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}],"strataClusters":{"aliases":` + string(aliases) + `}}`)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -359,7 +362,7 @@ func (s *Server) handleWellKnown(w http.ResponseWriter, r *http.Request) {
 		STUNServers:              s.cfg.STUNServers,
 		HeartbeatIntervalSeconds: int(s.cfg.HeartbeatInterval / time.Second),
 		DefaultMaxEndpoints:      s.cfg.DefaultMaxEndpoints,
-		MagicDNSIP:               s.cfg.DefaultMagicDNSIP,
+		MeshDNSIP:                s.cfg.DefaultMeshDNSIP,
 	}
 	if s.transparency != nil {
 		wk.TransparencyKey = s.transparency.PublicKey()
@@ -407,14 +410,14 @@ func (s *Server) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 	if cidr == "" {
 		cidr = s.cfg.DefaultCIDR
 	}
-	alloc, err := ipam.New(cidr, s.cfg.DefaultMagicDNSIP)
+	alloc, err := ipam.New(cidr, s.cfg.DefaultMeshDNSIP)
 	if err != nil {
 		writeError(w, api.ErrBadRequest("invalid_cidr", "%s", err.Error()))
 		return
 	}
-	dnsIP, err := netip.ParseAddr(s.cfg.DefaultMagicDNSIP)
+	dnsIP, err := netip.ParseAddr(s.cfg.DefaultMeshDNSIP)
 	if err != nil || !dnsIP.Is4() || !alloc.Contains(dnsIP) {
-		writeError(w, api.ErrBadRequest("invalid_cidr", "magic DNS IP %s does not lie inside CIDR %s; adjust --magic-dns-ip", s.cfg.DefaultMagicDNSIP, cidr))
+		writeError(w, api.ErrBadRequest("invalid_cidr", "MeshDNS IP %s does not lie inside CIDR %s; adjust --mesh-dns-ip", s.cfg.DefaultMeshDNSIP, cidr))
 		return
 	}
 	hours := s.cfg.MaxOfflineCacheHours
@@ -457,7 +460,7 @@ func (s *Server) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 		CIDR:                 cidr,
 		Domain:               domain,
 		PublicMeshDomain:     strings.TrimSpace(req.PublicMeshDomain),
-		MagicDNSIP:           s.cfg.DefaultMagicDNSIP,
+		MeshDNSIP:            s.cfg.DefaultMeshDNSIP,
 		MaxOfflineCacheHours: hours,
 		PolicyJSON:           defaultPolicyJSON(),
 		CreatedAt:            now,
@@ -985,6 +988,83 @@ func (s *Server) handleListDNSRecords(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, api.DNSRecordsResponse{Records: records})
 }
 
+func (s *Server) handleMeshDNS(w http.ResponseWriter, r *http.Request) {
+	tenantID := r.PathValue("tenantID")
+	networkID := r.PathValue("networkID")
+	if _, ok := s.requireTenantRole(w, r, tenantID, api.RoleTenantAdmin); !ok {
+		return
+	}
+	net, err := s.store.GetNetwork(r.Context(), tenantID, networkID)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	snap, err := s.getOrBuildSnapshot(r.Context(), tenantID, net)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	nm := &api.Netmap{
+		TenantID:   tenantID,
+		Network:    snap.Network,
+		Peers:      snap.Nodes,
+		DNSRecords: snap.DNSRecords,
+		Policy:     snap.Policy,
+		MeshDNSIP:  net.MeshDNSIP,
+	}
+	active := strata.ResolveActive(nm, "")
+	clusters := strata.Clusters(nm)
+	clusterResp := make([]api.MeshDNSCluster, 0, len(clusters))
+	for _, c := range clusters {
+		clusterResp = append(clusterResp, api.MeshDNSCluster{
+			Name:              c.Name,
+			IPv4:              c.IPv4,
+			ConnectorID:       c.ConnectorID,
+			ConnectorHostname: c.ConnectorHostname,
+			Connectors:        c.Connectors,
+		})
+	}
+	served := []string{"strata.local", "strata.internal"}
+	for _, domain := range []string{net.Domain, net.PublicMeshDomain} {
+		domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+		if domain == "" {
+			continue
+		}
+		found := false
+		for _, existing := range served {
+			if existing == domain {
+				found = true
+				break
+			}
+		}
+		if !found {
+			served = append(served, domain)
+		}
+	}
+	entries := meshdns.Entries(nm, active)
+	entryResp := make([]api.MeshDNSEntry, 0, len(entries))
+	for _, e := range entries {
+		entryResp = append(entryResp, api.MeshDNSEntry{
+			Name:       e.Name,
+			TargetIPv4: e.TargetIPv4,
+			TargetIPv6: e.TargetIPv6,
+			Wildcard:   e.Wildcard,
+			Source:     e.Source,
+			Detail:     e.Detail,
+		})
+	}
+	writeJSON(w, http.StatusOK, api.MeshDNSResponse{
+		NetworkID:        net.ID,
+		Domain:           net.Domain,
+		PublicMeshDomain: net.PublicMeshDomain,
+		MeshDNSIP:        net.MeshDNSIP,
+		ActiveCluster:    active,
+		Clusters:         clusterResp,
+		ServedDomains:    served,
+		Entries:          entryResp,
+	})
+}
+
 func (s *Server) handleCreateDNSRecord(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
@@ -1040,7 +1120,7 @@ func (s *Server) handleCreateDNSRecord(w http.ResponseWriter, r *http.Request) {
 			writeError(w, api.ErrBadRequest("invalid_target", "targetIPv4 must be a valid IPv4 address"))
 			return
 		}
-		alloc, err := ipam.New(net.CIDR, net.MagicDNSIP)
+		alloc, err := ipam.New(net.CIDR, net.MeshDNSIP)
 		if err != nil {
 			s.writeLogged(w, err)
 			return
@@ -1294,7 +1374,7 @@ func (s *Server) handleMap(w http.ResponseWriter, r *http.Request) {
 		Peers:                    peers,
 		DNSRecords:               records,
 		Policy:                   policy,
-		MagicDNSIP:               net.MagicDNSIP,
+		MeshDNSIP:                net.MeshDNSIP,
 		HeartbeatIntervalSeconds: int(s.cfg.HeartbeatInterval / time.Second),
 		MaxOfflineCacheHours:     net.MaxOfflineCacheHours,
 		NetmapVersion:            net.NetmapVersion,

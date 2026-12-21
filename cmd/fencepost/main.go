@@ -11,7 +11,7 @@ import (
 	"github.com/radryc/fencepost/pkg/version"
 )
 
-const usageText = `fencepost — plug-and-play P2P mesh VPN & MagicDNS
+const usageText = `fencepost — plug-and-play P2P mesh VPN & MeshDNS
 
 Usage:
   fencepost join <invite-link>       Enroll this device from a fencepost:// invite
@@ -24,7 +24,7 @@ Usage:
   fencepost logout                   Revoke this node and delete local keys
   fencepost down                     Disconnect the VPN tunnel / stop mesh socket via fencepostd
   fencepost strata list              List reachable Strata cluster connectors
-  fencepost strata use <name>        Point *.strata.local MagicDNS at the chosen cluster
+  fencepost strata use <name>        Point *.strata.local MeshDNS at the chosen cluster
   fencepost lb list                  Show live lb-edge allocated ports and VPN endpoints
   fencepost lb forward [--port N]    Mirror lb-edge allocated ports on local 127.0.0.1
   fencepost exit-node [<node|none>]  Select/clear an opt-in exit node for default-route traffic
@@ -49,7 +49,7 @@ fencepost up flags:
   --control-url https://api.vpn.example.com   API base URL (no compiled default)
   --auth-key-file <path>                      Non-interactive enrollment key file
   --auth-key <key>                            Non-interactive enrollment key (or FENCEPOST_AUTH_KEY)
-  --hostname <name>                           Override MagicDNS hostname
+  --hostname <name>                           Override MeshDNS hostname
   --advertise-tags tag:a,tag:b                Request ACL tags (validated by auth key/policy)
   --state-dir <dir>                           Override state directory (default /var/lib/fencepost as root)
 

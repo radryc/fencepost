@@ -3,6 +3,7 @@ package wgengine
 import (
 	"context"
 	"crypto/ecdh"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,9 @@ func (f *kernelFakeRunner) joined() string {
 }
 
 func TestEngineKernelWireGuardFastPath(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("kernel WireGuard fast path is Linux-only")
+	}
 	id := newKeyIdentity(t)
 	runner := &kernelFakeRunner{}
 	eng, err := NewEngine(EngineConfig{

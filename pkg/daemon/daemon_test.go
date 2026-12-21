@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -9,7 +11,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +28,16 @@ import (
 )
 
 func intPtr(v int) *int { return &v }
+
+func testIPCSocket(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		return `\\.\pipe\fencepost-test-` + hex.EncodeToString(b[:])
+	}
+	return filepath.Join(t.TempDir(), "fencepostd.sock")
+}
 
 func quietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
@@ -238,7 +252,7 @@ func TestDaemonSyncDNSAndRevocation(t *testing.T) {
 		t.Fatalf("unexpected IPs A=%s B=%s", nodeA.res.IPv4, nodeB.res.IPv4)
 	}
 
-	sock := filepath.Join(t.TempDir(), "fencepostd.sock")
+	sock := testIPCSocket(t)
 	d, err := New(Options{
 		StateDir:           stateDir,
 		SocketPath:         sock,
@@ -309,7 +323,7 @@ func TestDaemonSyncDNSAndRevocation(t *testing.T) {
 	}
 
 	// A new node appears; an explicit IPC sync picks it up immediately and
-	// MagicDNS resolves it from the refreshed netmap.
+	// MeshDNS resolves it from the refreshed netmap.
 	gamma := registerExtraNode(t, controlURL, token, "gamma")
 	if gamma.IPv4 != "100.120.0.3" {
 		t.Fatalf("gamma IP = %s", gamma.IPv4)
@@ -333,16 +347,16 @@ func TestDaemonSyncDNSAndRevocation(t *testing.T) {
 		t.Fatalf("ipc up = %+v", upResp)
 	}
 	downResp := ipcCall(t, sock, api.IPCCommandDown)
-	if !downResp.OK || downResp.Status == nil || downResp.Status.Connected || downResp.Status.MeshRunning || downResp.Status.DataPlaneActive {
-		t.Fatalf("ipc down = %+v", downResp)
+	if !downResp.OK || downResp.Status == nil || downResp.Status.Connected || downResp.Status.MeshRunning || downResp.Status.DataPlaneActive || downResp.Status.DNSRunning {
+		t.Fatalf("ipc down = %+v status=%+v", downResp, downResp.Status)
 	}
 	// Sync while suspended is rejected rather than silently reconnecting.
 	if syncDown := ipcCall(t, sock, api.IPCCommandSync); syncDown.OK || !strings.Contains(syncDown.Error, "VPN is down") {
 		t.Fatalf("sync while down = %+v", syncDown)
 	}
-	// Up reconnects the daemon and restores control-plane/MagicDNS state.
+	// Up reconnects the daemon and restores control-plane/MeshDNS state.
 	upAgain := ipcCall(t, sock, api.IPCCommandUp)
-	if !upAgain.OK || upAgain.Status == nil || !upAgain.Status.Connected {
+	if !upAgain.OK || upAgain.Status == nil || !upAgain.Status.Connected || !upAgain.Status.DNSRunning {
 		t.Fatalf("ipc up after down = %+v status=%+v", upAgain, upAgain.Status)
 	}
 	waitFor(t, "DNS restored after reconnect", func() bool {
@@ -350,7 +364,7 @@ func TestDaemonSyncDNSAndRevocation(t *testing.T) {
 		return rcode == dnsmessage.RCodeSuccess && len(ips) == 1 && ips[0] == "100.120.0.2"
 	})
 
-	// Revoking the node is surfaced by the daemon and clears MagicDNS.
+	// Revoking the node is surfaced by the daemon and clears MeshDNS.
 	if err := admin.DeleteNode(ctx, "acme", nodeA.id.NodeID); err != nil {
 		t.Fatalf("revoke node: %v", err)
 	}
@@ -383,14 +397,14 @@ func TestDaemonSyncDNSAndRevocation(t *testing.T) {
 	if err := stopDaemon(); err != nil {
 		t.Fatalf("daemon Run returned: %v", err)
 	}
-	if _, err := net.Dial("unix", sock); err == nil {
+	if tryIPCStatus(sock) != nil {
 		t.Fatal("IPC socket still present after daemon stop")
 	}
 }
 
 func TestDaemonUnenrolledAndLateEnrollment(t *testing.T) {
 	stateDir := t.TempDir()
-	sock := filepath.Join(t.TempDir(), "fencepostd.sock")
+	sock := testIPCSocket(t)
 	d, err := New(Options{
 		StateDir:     stateDir,
 		SocketPath:   sock,
@@ -440,7 +454,7 @@ func TestDaemonUnenrolledAndLateEnrollment(t *testing.T) {
 
 func TestDaemonCacheRestoreAtStartup(t *testing.T) {
 	// Pre-populate a valid config, keys, and netmap cache, but point at an
-	// unreachable control URL so the daemon serves cached MagicDNS offline.
+	// unreachable control URL so the daemon serves cached MeshDNS offline.
 	stateDir := t.TempDir()
 	paths := client.Paths(stateDir)
 	id, err := keys.Generate()
@@ -453,16 +467,16 @@ func TestDaemonCacheRestoreAtStartup(t *testing.T) {
 	if err := client.SaveConfig(paths.ConfigPath, &client.Config{
 		ControlURL: "http://127.0.0.1:1", TenantID: "acme", NetworkID: "default",
 		NodeID: id.NodeID, Hostname: "alpha", IPv4: "100.120.0.1",
-		Domain: api.DefaultDomain, MagicDNSIP: api.DefaultMagicDNSIP, Enrolled: true,
+		Domain: api.DefaultDomain, MeshDNSIP: api.DefaultMeshDNSIP, Enrolled: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	nm := &api.Netmap{
 		ETag: "7:0:0", NetmapVersion: 7,
-		Network:    api.NetworkInfo{ID: "default", Name: "default", CIDR: api.DefaultCIDR, Domain: api.DefaultDomain},
-		Self:       api.NodeView{ID: id.NodeID, Hostname: "alpha", IPv4: "100.120.0.1"},
-		Peers:      []api.NodeView{{ID: "n2", Hostname: "beta", IPv4: "100.120.0.2"}},
-		MagicDNSIP: api.DefaultMagicDNSIP, HeartbeatIntervalSeconds: 120,
+		Network:   api.NetworkInfo{ID: "default", Name: "default", CIDR: api.DefaultCIDR, Domain: api.DefaultDomain},
+		Self:      api.NodeView{ID: id.NodeID, Hostname: "alpha", IPv4: "100.120.0.1"},
+		Peers:     []api.NodeView{{ID: "n2", Hostname: "beta", IPv4: "100.120.0.2"}},
+		MeshDNSIP: api.DefaultMeshDNSIP, HeartbeatIntervalSeconds: 120,
 	}
 	if err := client.SaveCache(paths.CachePath, nm); err != nil {
 		t.Fatal(err)
@@ -702,5 +716,124 @@ func TestNewDefaultsAndInvalidState(t *testing.T) {
 	var apiErr *api.Error
 	if errors.As(err, &apiErr) {
 		t.Fatalf("unexpected api error for corrupt config: %v", err)
+	}
+}
+
+func TestDaemonConcurrentStartDNSNoStatusClobber(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := pc.LocalAddr().String()
+	_ = pc.Close()
+
+	d, err := New(Options{
+		StateDir:  t.TempDir(),
+		DNSListen: addr,
+		Logger:    quietLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer d.stopDNS()
+
+	const callers = 10
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			d.startDNS(ctx)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	st := d.Status()
+	if !st.DNSRunning || st.DNSListenAddr != addr || st.DNSLastError != "" {
+		t.Fatalf("unexpected DNS status after concurrent startDNS: running=%v addr=%q want=%q err=%q",
+			st.DNSRunning, st.DNSListenAddr, addr, st.DNSLastError)
+	}
+	d.stopDNS()
+	st = d.Status()
+	if st.DNSRunning || st.DNSListenAddr != "" || st.DNSLastError != "" {
+		t.Fatalf("unexpected DNS status after stopDNS: %+v", st)
+	}
+}
+
+func TestEvaluateReadiness(t *testing.T) {
+	// Enrolled + Connected but DNS missing.
+	st := api.DaemonStatus{Enrolled: true, Connected: true, DataPlaneActive: true}
+	if ready, detail := evaluateReadiness(&st, true, true); ready || detail != "starting MeshDNS" {
+		t.Fatalf("missing DNS = (%v, %q), want (false, starting MeshDNS)", ready, detail)
+	}
+
+	// DNS running, TUN missing.
+	st = api.DaemonStatus{Enrolled: true, Connected: true, DNSRunning: true}
+	if ready, detail := evaluateReadiness(&st, true, true); ready || detail != "configuring tunnel" {
+		t.Fatalf("missing TUN = (%v, %q), want (false, configuring tunnel)", ready, detail)
+	}
+
+	// Active Strata connector with no path yet.
+	st = api.DaemonStatus{
+		Enrolled:        true,
+		Connected:       true,
+		DataPlaneActive: true,
+		DNSRunning:      true,
+		ActiveCluster:   "strata-dev",
+		StrataClusters:  []api.StrataCluster{{Name: "strata-dev", ConnectorID: "conn-1"}},
+		PeerList:        []api.DaemonPeer{{ID: "conn-1", Hostname: "connector", Path: "none"}},
+	}
+	if ready, detail := evaluateReadiness(&st, true, true); ready || !strings.Contains(detail, "strata-dev") {
+		t.Fatalf("connector path=none = (%v, %q), want false mentioning strata-dev", ready, detail)
+	}
+
+	// Connector path established -> ready!
+	st.PeerList[0].Path = "wan"
+	if ready, detail := evaluateReadiness(&st, true, true); !ready || detail != "" {
+		t.Fatalf("connector path=wan = (%v, %q), want (true, \"\")", ready, detail)
+	}
+
+	// No active cluster, peer path=none -> not ready.
+	st.ActiveCluster = ""
+	st.PeerList[0].Path = ""
+	if ready, detail := evaluateReadiness(&st, true, true); ready || detail != "establishing peer paths..." {
+		t.Fatalf("peer path empty = (%v, %q), want (false, establishing peer paths...)", ready, detail)
+	}
+
+	// Peer path=relay -> ready!
+	st.PeerList[0].Path = "relay"
+	if ready, detail := evaluateReadiness(&st, true, true); !ready || detail != "" {
+		t.Fatalf("peer path=relay = (%v, %q), want (true, \"\")", ready, detail)
+	}
+}
+
+func TestWaitIntervalFastSelfHealWhenDNSNotRunning(t *testing.T) {
+	d, err := New(Options{
+		StateDir:          t.TempDir(),
+		DNSListen:         "127.0.0.1:0",
+		HeartbeatInterval: 120 * time.Second,
+		Logger:            quietLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	d.status.Enrolled = true
+	d.status.Connected = true
+	d.status.DNSRunning = false
+	d.mu.Unlock()
+	if got := d.waitInterval(); got != 3*time.Second {
+		t.Fatalf("waitInterval with DNS not running = %v, want 3s", got)
+	}
+	d.mu.Lock()
+	d.status.DNSRunning = true
+	d.mu.Unlock()
+	if got := d.waitInterval(); got != 120*time.Second {
+		t.Fatalf("waitInterval with DNS running = %v, want 120s", got)
 	}
 }

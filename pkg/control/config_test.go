@@ -98,10 +98,10 @@ func TestParseConfigValidationAndHelp(t *testing.T) {
 		t.Fatalf("sqlite defaults rejected: cfg=%+v err=%v", cfg, err)
 	}
 	if _, err := ParseConfig([]string{"--cidr", "100.121.0.0/16"}, envMap(nil), &errBuf); err == nil {
-		t.Fatal("expected default magic DNS IP outside custom CIDR to be rejected")
+		t.Fatal("expected default MeshDNS IP outside custom CIDR to be rejected")
 	}
-	if _, err := ParseConfig([]string{"--cidr", "100.121.0.0/16", "--magic-dns-ip", "100.121.0.53"}, envMap(nil), &errBuf); err != nil {
-		t.Fatalf("matching cidr/magic pair rejected: %v", err)
+	if _, err := ParseConfig([]string{"--cidr", "100.121.0.0/16", "--mesh-dns-ip", "100.121.0.53"}, envMap(nil), &errBuf); err != nil {
+		t.Fatalf("matching cidr/DNS pair rejected: %v", err)
 	}
 	if _, err := ParseConfig([]string{"--heartbeat-interval", "1s"}, envMap(nil), &errBuf); err == nil {
 		t.Fatal("expected too-short heartbeat to be rejected")

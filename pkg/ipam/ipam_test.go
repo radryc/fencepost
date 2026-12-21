@@ -79,7 +79,7 @@ func TestAllocatorDefaultCIDR(t *testing.T) {
 		t.Fatal(err)
 	}
 	if ip.String() == "100.120.0.53" {
-		t.Fatal("allocator handed out reserved MagicDNS IP")
+		t.Fatal("allocator handed out reserved MeshDNS IP")
 	}
 	if ip.String() != "100.120.0.54" {
 		t.Fatalf("after reserved IP got %s, want 100.120.0.54", ip)

@@ -1,6 +1,6 @@
-// Package magicdns implements the embedded MagicDNS responder that resolves
+// Package meshdns implements the embedded MeshDNS responder that resolves
 // mesh node names and custom overrides from a cached Fencepost netmap.
-package magicdns
+package meshdns
 
 import (
 	"context"
@@ -55,7 +55,7 @@ func NewResolver() *Resolver {
 
 // SetUpstreams configures recursive upstream DNS servers used when a query is
 // outside the locally served split-DNS domains (for example when the OS uses
-// the direct resolv.conf fallback and sends all queries to MagicDNS).
+// the direct resolv.conf fallback and sends all queries to MeshDNS).
 func (r *Resolver) SetUpstreams(upstreams []netip.AddrPort) {
 	out := make([]netip.AddrPort, 0, len(upstreams))
 	seen := make(map[netip.AddrPort]bool, len(upstreams))
@@ -204,6 +204,180 @@ func (r *Resolver) UpdateWithStrata(nm *api.Netmap, activeCluster string) {
 	r.suffixes = suffixes
 	r.rev = rev
 	r.mu.Unlock()
+}
+
+// Sources for synthesized MeshDNS entries.
+const (
+	EntrySourceNode            = "node"
+	EntrySourceClusterAlias    = "cluster-alias"
+	EntrySourceClusterInternal = "cluster-internal"
+	EntrySourceCustom          = "custom"
+)
+
+// Entry describes one effective MeshDNS answer for inventory/display.
+type Entry struct {
+	Name       string
+	TargetIPv4 string
+	TargetIPv6 string
+	Wildcard   bool
+	Source     string
+	Detail     string
+}
+
+// Entries returns the effective MeshDNS answers for nm annotated with their
+// source. It uses the same index builder as UpdateWithStrata so the listing
+// matches what clients resolve. Custom records are included with Source
+// EntrySourceCustom so callers can keep overrides separate if desired.
+func Entries(nm *api.Netmap, activeCluster string) []Entry {
+	r := NewResolver()
+	r.UpdateWithStrata(nm, activeCluster)
+	entries := make([]Entry, 0, len(r.names)+len(r.suffixes))
+	if len(r.names) == 0 && len(r.suffixes) == 0 {
+		return entries
+	}
+
+	nodeDetails := make(map[string]string)
+	aliasExact := make(map[string]string)
+	aliasSuffix := make(map[string]string)
+	internalExact := make(map[string]string)
+	internalSuffix := make(map[string]string)
+	customNames := make(map[string]bool)
+	if nm != nil {
+		domain := normalizeName(nm.Network.Domain)
+		publicDomain := normalizeName(nm.Network.PublicMeshDomain)
+		nodes := make([]api.NodeView, 0, len(nm.Peers)+1)
+		nodes = append(nodes, nm.Self)
+		nodes = append(nodes, nm.Peers...)
+		for _, n := range nodes {
+			ip4, _ := parseIPv4(n.IPv4)
+			ip6, _ := parseIPv6(n.IPv6)
+			if !ip4.IsValid() && !ip6.IsValid() {
+				continue
+			}
+			host := normalizeName(n.Hostname)
+			if host == "" {
+				continue
+			}
+			detail := "Enrolled node " + host
+			if cluster := strings.TrimSpace(n.ClusterName); cluster != "" {
+				detail += " (cluster " + cluster + ")"
+			}
+			nodeDetails[host] = detail
+			if domain != "" && !strings.Contains(host, ".") {
+				nodeDetails[host+"."+domain] = detail
+			}
+			if publicDomain != "" && !strings.Contains(host, ".") {
+				nodeDetails[host+"."+publicDomain] = detail
+			}
+		}
+		for _, d := range nm.DNSRecords {
+			if name := normalizeName(d.Name); name != "" {
+				customNames[name] = true
+			}
+		}
+		clusters := strata.Clusters(nm)
+		strataDNS := strata.DNS(nm, activeCluster)
+		if c, ok := strata.FindCluster(clusters, strataDNS.Active); ok && c.Name != "" {
+			detail := "Strata cluster " + c.Name
+			if c.ConnectorHostname != "" {
+				detail += " via connector " + c.ConnectorHostname
+			}
+			for name := range strataDNS.Exact {
+				if !strings.HasSuffix(name, ".strata.internal") {
+					aliasExact[normalizeName(name)] = detail
+				}
+			}
+			for suffix := range strataDNS.Suffixes {
+				if !strings.HasSuffix(suffix, ".strata.internal") {
+					aliasSuffix[suffix] = detail
+				}
+			}
+		}
+		for _, c := range clusters {
+			base := normalizeName(c.Name)
+			if base == "" || c.IPv4 == "" {
+				continue
+			}
+			detail := "Strata cluster " + c.Name
+			if c.ConnectorHostname != "" {
+				detail += " via connector " + c.ConnectorHostname
+			}
+			internalExact[base+".strata.internal"] = detail
+			internalSuffix["."+base+".strata.internal"] = detail
+		}
+	}
+
+	for name, rec := range r.names {
+		source, detail := classifyEntry(name, nodeDetails, aliasExact, internalExact, customNames)
+		e := Entry{Name: name, Source: source, Detail: detail}
+		if rec.ipv4.IsValid() {
+			e.TargetIPv4 = rec.ipv4.String()
+		}
+		if rec.ipv6.IsValid() {
+			e.TargetIPv6 = rec.ipv6.String()
+		}
+		entries = append(entries, e)
+	}
+	for suffix, rec := range r.suffixes {
+		source := EntrySourceClusterAlias
+		detail := aliasSuffix[suffix]
+		if d := internalSuffix[suffix]; d != "" {
+			source = EntrySourceClusterInternal
+			detail = d
+		}
+		e := Entry{Name: "*" + suffix, TargetIPv4: rec.ipv4.String(), Wildcard: true, Source: source, Detail: detail}
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		ri, rj := entrySourceRank(entries[i].Source), entrySourceRank(entries[j].Source)
+		if ri != rj {
+			return ri < rj
+		}
+		if entries[i].Name != entries[j].Name {
+			return entries[i].Name < entries[j].Name
+		}
+		return !entries[i].Wildcard && entries[j].Wildcard
+	})
+	return entries
+}
+
+func classifyEntry(name string, nodeDetails, aliasExact, internalExact map[string]string, customNames map[string]bool) (string, string) {
+	if customNames[name] {
+		detail := "Custom record stored in tenant DNS overrides"
+		if _, ok := nodeDetails[name]; ok {
+			detail = "Custom override of built-in node name"
+		} else if _, ok := aliasExact[name]; ok {
+			detail = "Custom override of Strata alias"
+		} else if _, ok := internalExact[name]; ok {
+			detail = "Custom override of cluster internal name"
+		}
+		return EntrySourceCustom, detail
+	}
+	if detail, ok := nodeDetails[name]; ok {
+		return EntrySourceNode, detail
+	}
+	if detail, ok := aliasExact[name]; ok {
+		return EntrySourceClusterAlias, detail
+	}
+	if detail, ok := internalExact[name]; ok {
+		return EntrySourceClusterInternal, detail
+	}
+	return "built-in", "Built-in MeshDNS name"
+}
+
+func entrySourceRank(source string) int {
+	switch source {
+	case EntrySourceClusterAlias:
+		return 0
+	case EntrySourceClusterInternal:
+		return 1
+	case EntrySourceNode:
+		return 2
+	case EntrySourceCustom:
+		return 3
+	default:
+		return 4
+	}
 }
 
 func (r *Resolver) lookup(key string) (record, bool) {

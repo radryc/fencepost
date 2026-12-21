@@ -61,7 +61,7 @@ type Store interface {
 	UpdateNetwork(ctx context.Context, tenantID, networkID string, fn func(*api.Network) error) (*api.Network, error)
 	PutPolicy(ctx context.Context, tenantID, networkID string, policy json.RawMessage) (*api.Network, error)
 
-	// Custom MagicDNS records.
+	// Custom MeshDNS records.
 	ListDNSRecords(ctx context.Context, tenantID, networkID string) ([]api.DNSRecord, error)
 	PutDNSRecord(ctx context.Context, tenantID, networkID string, rec api.DNSRecord) (*api.DNSRecord, error)
 	DeleteDNSRecord(ctx context.Context, tenantID, networkID, recordID string) error

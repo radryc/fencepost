@@ -27,7 +27,7 @@ type Chunk struct {
 // SplitMessage serializes msg and splits it into chunks of at most chunkSize
 // bytes.
 func SplitMessage(msg Message, chunkSize int) ([]Chunk, error) {
-	if msg.Type != TypePropose && msg.Type != TypeAck && msg.Type != TypeCommit {
+	if msg.Type != TypePropose && msg.Type != TypeAck && msg.Type != TypeCommit && msg.Type != TypeReset {
 		return nil, fmt.Errorf("pqc: cannot split message type %q", msg.Type)
 	}
 	if chunkSize <= 0 {
@@ -107,7 +107,7 @@ func (r *Reassembler) Add(peerID string, c Chunk) (*Message, error) {
 	if peerID == "" {
 		return nil, errors.New("pqc: peerID is required")
 	}
-	if c.Type != TypePropose && c.Type != TypeAck && c.Type != TypeCommit {
+	if c.Type != TypePropose && c.Type != TypeAck && c.Type != TypeCommit && c.Type != TypeReset {
 		return nil, fmt.Errorf("pqc: invalid chunk type %q", c.Type)
 	}
 	if c.Total < 1 || c.Total > maxChunks || c.Seq < 0 || c.Seq >= c.Total {
@@ -356,8 +356,25 @@ func (t *Transport) HandleChunk(peerID string, c Chunk) error {
 	prevEpoch := s.ActiveEpoch()
 	next, err := s.Handle(*msg)
 	if err != nil {
-		t.mu.Unlock()
-		return err
+		if !errors.Is(err, ErrEpochDesync) {
+			t.mu.Unlock()
+			return err
+		}
+		// Epoch desync usually means one side restarted and lost its
+		// in-memory PQ PSK. Reset local state and rekey from epoch 1: the
+		// initiator starts a fresh proposal, and the responder asks the
+		// initiator to reset via a RESET message.
+		s.Reset()
+		if s.IsInitiator() {
+			next, err = s.Begin()
+			if err != nil {
+				t.mu.Unlock()
+				return err
+			}
+			t.started[peerID] = true
+		} else {
+			next = &Message{Type: TypeReset}
+		}
 	}
 	var chunks []Chunk
 	if next != nil {

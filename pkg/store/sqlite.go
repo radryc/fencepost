@@ -218,6 +218,9 @@ func loadNetworkTx(tx *sql.Tx, tenantID, networkID string) (*api.Network, error)
 	if err := unmarshalRow(raw, &n); err != nil {
 		return nil, err
 	}
+	if n.MeshDNSIP == "" {
+		n.MeshDNSIP = api.DefaultMeshDNSIP
+	}
 	return &n, nil
 }
 
@@ -442,7 +445,7 @@ func (s *SQLite) CreateTenant(ctx context.Context, t *api.Tenant, n *api.Network
 	if n.ID == "" {
 		return api.ErrBadRequest("invalid_request", "network id is required")
 	}
-	if _, err := ipam.New(n.CIDR, n.MagicDNSIP); err != nil {
+	if _, err := ipam.New(n.CIDR, n.MeshDNSIP); err != nil {
 		return api.ErrBadRequest("invalid_cidr", "%s", err.Error())
 	}
 	return s.withTx(ctx, func(tx *sql.Tx) error {
@@ -814,7 +817,7 @@ func (s *SQLite) PutPolicy(ctx context.Context, tenantID, networkID string, poli
 	return out, nil
 }
 
-// ListDNSRecords lists custom MagicDNS overrides for a network.
+// ListDNSRecords lists custom MeshDNS overrides for a network.
 func (s *SQLite) ListDNSRecords(ctx context.Context, tenantID, networkID string) ([]api.DNSRecord, error) {
 	out := []api.DNSRecord{}
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
@@ -1217,7 +1220,7 @@ func (s *SQLite) RegisterNode(ctx context.Context, req RegisterNodeRequest) (*Re
 		return nil, api.QuotaExceededError(t.ID, used, limit)
 	}
 
-	alloc, err := ipam.New(net.CIDR, net.MagicDNSIP)
+	alloc, err := ipam.New(net.CIDR, net.MeshDNSIP)
 	if err != nil {
 		return nil, api.NewError(http.StatusInternalServerError, "internal_error", "network CIDR is invalid: %v", err)
 	}

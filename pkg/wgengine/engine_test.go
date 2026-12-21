@@ -128,7 +128,7 @@ func testIPv4Packet(t *testing.T, src, dst, payload string) []byte {
 	return pkt
 }
 
-func TestEngineWireGuardDataPlaneOverMagicSock(t *testing.T) {
+func TestEngineWireGuardDataPlaneOverMeshSock(t *testing.T) {
 	idA := newKeyIdentity(t)
 	idB := newKeyIdentity(t)
 	sockA := startSock(t, "node-a", idA)
@@ -137,14 +137,14 @@ func TestEngineWireGuardDataPlaneOverMagicSock(t *testing.T) {
 	tunB := newFakeTUN("fp0", 1280)
 
 	engA, err := NewEngine(EngineConfig{
-		NodeID: "node-a", NodeKey: idA.NodeKey(), Magic: sockA, Tun: tunA,
+		NodeID: "node-a", NodeKey: idA.NodeKey(), MeshSock: sockA, Tun: tunA,
 		InterfaceName: "fp0", MTU: 1280, Logger: quietLog(),
 	})
 	if err != nil {
 		t.Fatalf("NewEngine A: %v", err)
 	}
 	engB, err := NewEngine(EngineConfig{
-		NodeID: "node-b", NodeKey: idB.NodeKey(), Magic: sockB, Tun: tunB,
+		NodeID: "node-b", NodeKey: idB.NodeKey(), MeshSock: sockB, Tun: tunB,
 		InterfaceName: "fp0", MTU: 1280, Logger: quietLog(),
 	})
 	if err != nil {
@@ -267,7 +267,7 @@ func TestEngineOSConfigErrorSurfaced(t *testing.T) {
 	id := newKeyIdentity(t)
 	sock := startSock(t, "node-os", id)
 	tunDev := newFakeTUN("fp0", 1280)
-	eng, err := NewEngine(EngineConfig{NodeID: "node-os", NodeKey: id.NodeKey(), Magic: sock, Tun: tunDev, Logger: quietLog()})
+	eng, err := NewEngine(EngineConfig{NodeID: "node-os", NodeKey: id.NodeKey(), MeshSock: sock, Tun: tunDev, Logger: quietLog()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,11 +301,11 @@ func TestEngineReceiverACLPolicy(t *testing.T) {
 	tunA := newFakeTUN("fp0", 1280)
 	tunB := newFakeTUN("fp0", 1280)
 
-	engA, err := NewEngine(EngineConfig{NodeID: "node-a", NodeKey: idA.NodeKey(), Magic: sockA, Tun: tunA, Logger: quietLog()})
+	engA, err := NewEngine(EngineConfig{NodeID: "node-a", NodeKey: idA.NodeKey(), MeshSock: sockA, Tun: tunA, Logger: quietLog()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	engB, err := NewEngine(EngineConfig{NodeID: "node-b", NodeKey: idB.NodeKey(), Magic: sockB, Tun: tunB, Logger: quietLog()})
+	engB, err := NewEngine(EngineConfig{NodeID: "node-b", NodeKey: idB.NodeKey(), MeshSock: sockB, Tun: tunB, Logger: quietLog()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +399,7 @@ func TestEngineDNSConfigErrorSurfaced(t *testing.T) {
 	id := newKeyIdentity(t)
 	sock := startSock(t, "node-dns", id)
 	tunDev := newFakeTUN("fp0", 1280)
-	eng, err := NewEngine(EngineConfig{NodeID: "node-dns", NodeKey: id.NodeKey(), Magic: sock, Tun: tunDev, Logger: quietLog()})
+	eng, err := NewEngine(EngineConfig{NodeID: "node-dns", NodeKey: id.NodeKey(), MeshSock: sock, Tun: tunDev, Logger: quietLog()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,8 +412,8 @@ func TestEngineDNSConfigErrorSurfaced(t *testing.T) {
 	eng.iface = "fp-missing-test0"
 	eng.mu.Unlock()
 	eng.reconcileDNS(&api.Netmap{
-		Network:    api.NetworkInfo{CIDR: "100.120.0.0/13", Domain: "fp.internal"},
-		MagicDNSIP: "100.120.0.53",
+		Network:   api.NetworkInfo{CIDR: "100.120.0.0/13", Domain: "fp.internal"},
+		MeshDNSIP: "100.120.0.53",
 	})
 	if eng.DNSConfigError() == "" {
 		t.Fatal("expected DNSConfigError after split-DNS apply failure")
@@ -423,7 +423,7 @@ func TestEngineDNSConfigErrorSurfaced(t *testing.T) {
 	}
 }
 
-func TestEngineRequiresStartedMagicSock(t *testing.T) {
+func TestEngineRequiresStartedMeshSock(t *testing.T) {
 	id := newKeyIdentity(t)
 	m, err := New(Config{NodeID: "node", DiscoKey: id.DiscoKey(), ListenAddr: "127.0.0.1:0", Logger: quietLog()})
 	if err != nil {
@@ -431,11 +431,11 @@ func TestEngineRequiresStartedMagicSock(t *testing.T) {
 	}
 	defer m.Close()
 	tunDev := newFakeTUN("fp0", 1280)
-	eng, err := NewEngine(EngineConfig{NodeID: "node", NodeKey: id.NodeKey(), Magic: m, Tun: tunDev, Logger: quietLog()})
+	eng, err := NewEngine(EngineConfig{NodeID: "node", NodeKey: id.NodeKey(), MeshSock: m, Tun: tunDev, Logger: quietLog()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := eng.Start(context.Background()); err == nil {
-		t.Fatal("expected Start to fail before MagicSock is started")
+		t.Fatal("expected Start to fail before MeshSock is started")
 	}
 }
