@@ -1,0 +1,111 @@
+// Command fencepostd is the privileged background daemon for Fencepost. In
+// this build it owns local IPC, control-plane heartbeat/netmap maintenance,
+// and the embedded MagicDNS responder; the TUN/WireGuard data plane is the
+// next milestone.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/radryc/fencepost/pkg/client"
+	"github.com/radryc/fencepost/pkg/daemon"
+	"github.com/radryc/fencepost/pkg/ipc"
+	"github.com/radryc/fencepost/pkg/version"
+)
+
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func parseDurationOrSeconds(v string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, errors.New("empty duration")
+	}
+	if n, err := strconv.Atoi(v); err == nil {
+		return time.Duration(n) * time.Second, nil
+	}
+	return time.ParseDuration(v)
+}
+
+func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	fs := flag.NewFlagSet("fencepostd", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	stateDir := fs.String("state-dir", "", "state directory (env FENCEPOST_STATE_DIR; default /var/lib/fencepost as root)")
+	ipcSocket := fs.String("ipc-socket", envOr("FENCEPOST_IPC_SOCKET", ipc.DefaultUnixSocket), "local IPC socket path (env FENCEPOST_IPC_SOCKET)")
+	dnsListen := fs.String("dns-listen", envOr("FENCEPOST_DNS_LISTEN", "100.120.0.53:53"), "MagicDNS listen address, or 'off' to disable (env FENCEPOST_DNS_LISTEN)")
+	heartbeatStr := fs.String("heartbeat-interval", envOr("FENCEPOST_HEARTBEAT_INTERVAL", ""), "override control-plane heartbeat interval, e.g. 120s (env FENCEPOST_HEARTBEAT_INTERVAL)")
+	showVersion := fs.Bool("version", false, "print version and exit")
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
+	if *showVersion {
+		fmt.Println(version.String())
+		return
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "fencepostd: unexpected argument %q\n", fs.Arg(0))
+		os.Exit(2)
+	}
+	var heartbeatOverride time.Duration
+	if *heartbeatStr != "" {
+		d, err := parseDurationOrSeconds(*heartbeatStr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fencepostd: invalid --heartbeat-interval:", err)
+			os.Exit(2)
+		}
+		if d < 100*time.Millisecond {
+			fmt.Fprintln(os.Stderr, "fencepostd: --heartbeat-interval must be at least 100ms")
+			os.Exit(2)
+		}
+		heartbeatOverride = d
+	}
+
+	resolvedStateDir := client.ResolveStateDir(*stateDir)
+	opts := daemon.Options{
+		StateDir:          resolvedStateDir,
+		SocketPath:        strings.TrimSpace(*ipcSocket),
+		DNSListen:         strings.TrimSpace(*dnsListen),
+		HeartbeatInterval: heartbeatOverride,
+		Logger:            logger,
+	}
+	d, err := daemon.New(opts)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fencepostd:", err)
+		os.Exit(1)
+	}
+
+	logger.Info("fencepostd starting",
+		"version", version.Version,
+		"stateDir", resolvedStateDir,
+		"ipcSocket", opts.SocketPath,
+		"dnsListen", opts.DNSListen,
+		"dataPlane", daemon.DataPlaneInactive,
+	)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := d.Run(ctx); err != nil {
+		logger.Error("fencepostd exited with error", "error", err)
+		os.Exit(1)
+	}
+	logger.Info("fencepostd stopped")
+}
