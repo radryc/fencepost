@@ -1,6 +1,7 @@
 dist/
-fencepost
-fencepostd
-fencepost-control
-fencepost-tray
+/fencepost
+/fencepostd
+/fencepost-control
+/fencepost-tray
+/fencepost-connector
 *.exe

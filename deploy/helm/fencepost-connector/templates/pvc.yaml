@@ -1,0 +1,14 @@
+{{- if eq .Values.state.persistence "pvc" }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "fencepost-connector.fullname" . }}
+  labels:
+    {{- include "fencepost-connector.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.state.pvcSize }}
+{{- end }}

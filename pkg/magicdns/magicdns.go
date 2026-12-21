@@ -18,6 +18,7 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/radryc/fencepost/pkg/api"
+	"github.com/radryc/fencepost/pkg/strata"
 )
 
 // DefaultTTL is the DNS TTL used for mesh answers.
@@ -33,6 +34,7 @@ type record struct {
 type Resolver struct {
 	mu              sync.RWMutex
 	names           map[string]record // canonical lowercase FQDN (no trailing dot) -> addresses
+	suffixes        map[string]record // leading-dot wildcard suffixes (for example .lb.strata.local)
 	rev             map[string]string // in-addr.arpa name -> canonical FQDN
 	ttl             uint32
 	upstreams       []netip.AddrPort
@@ -44,6 +46,7 @@ type Resolver struct {
 func NewResolver() *Resolver {
 	return &Resolver{
 		names:           make(map[string]record),
+		suffixes:        make(map[string]record),
 		rev:             make(map[string]string),
 		ttl:             DefaultTTL,
 		upstreamTimeout: 2 * time.Second,
@@ -101,7 +104,15 @@ func (r *Resolver) SetTTL(ttl uint32) {
 
 // Update rebuilds the lookup index from nm. Passing nil clears all records.
 func (r *Resolver) Update(nm *api.Netmap) {
+	r.UpdateWithStrata(nm, "")
+}
+
+// UpdateWithStrata rebuilds the lookup index and resolves Strata cluster
+// aliases to the connector for activeCluster (falling back to the policy
+// default or sole discovered cluster).
+func (r *Resolver) UpdateWithStrata(nm *api.Netmap, activeCluster string) {
 	names := make(map[string]record)
+	suffixes := make(map[string]record)
 	rev := make(map[string]string)
 	if nm != nil {
 		domain := normalizeName(nm.Network.Domain)
@@ -148,7 +159,26 @@ func (r *Resolver) Update(nm *api.Netmap) {
 			}
 		}
 
-		// Custom overrides win over node hostnames.
+		// Strata cluster aliases resolve to the active connector. They sit
+		// between node hostnames and admin DNS overrides so explicit custom
+		// records still win.
+		strataDNS := strata.DNS(nm, activeCluster)
+		for name, ip := range strataDNS.Exact {
+			if ip4, ok := parseIPv4(ip); ok {
+				names[normalizeName(name)] = record{ipv4: ip4}
+			}
+		}
+		for suffix, ip := range strataDNS.Suffixes {
+			if ip4, ok := parseIPv4(ip); ok {
+				suffix = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(suffix), "."))
+				if !strings.HasPrefix(suffix, ".") {
+					suffix = "." + suffix
+				}
+				suffixes[suffix] = record{ipv4: ip4}
+			}
+		}
+
+		// Custom overrides win over node hostnames and cluster aliases.
 		for _, d := range nm.DNSRecords {
 			name := normalizeName(d.Name)
 			if name == "" {
@@ -171,8 +201,29 @@ func (r *Resolver) Update(nm *api.Netmap) {
 
 	r.mu.Lock()
 	r.names = names
+	r.suffixes = suffixes
 	r.rev = rev
 	r.mu.Unlock()
+}
+
+func (r *Resolver) lookup(key string) (record, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if rec, ok := r.names[key]; ok {
+		return rec, true
+	}
+	best := ""
+	var bestRec record
+	for suffix, rec := range r.suffixes {
+		if len(key) > len(suffix) && strings.HasSuffix(key, suffix) && len(suffix) > len(best) {
+			best = suffix
+			bestRec = rec
+		}
+	}
+	if best != "" {
+		return bestRec, true
+	}
+	return record{}, false
 }
 
 // Handle processes a single DNS wire-format query and returns the response.
@@ -213,8 +264,8 @@ func (r *Resolver) Handle(query []byte) []byte {
 			})
 		}
 	case dnsmessage.TypeA, dnsmessage.TypeAAAA, dnsmessage.TypeALL:
+		rec, ok := r.lookup(key)
 		r.mu.RLock()
-		rec, ok := r.names[key]
 		ttl := r.ttl
 		r.mu.RUnlock()
 		if !ok {
@@ -235,10 +286,7 @@ func (r *Resolver) Handle(query []byte) []byte {
 	default:
 		// Validate existence so unsupported types return NODATA for known
 		// names and NXDOMAIN for unknown names.
-		r.mu.RLock()
-		_, ok := r.names[key]
-		r.mu.RUnlock()
-		if !ok {
+		if _, ok := r.lookup(key); !ok {
 			return r.forwardOrNameError(query, hdr, q, key)
 		}
 	}

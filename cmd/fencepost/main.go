@@ -23,6 +23,10 @@ Usage:
   fencepost doctor                   Plain-English health check with fix hints
   fencepost logout                   Revoke this node and delete local keys
   fencepost down                     Disconnect the VPN tunnel / stop mesh socket via fencepostd
+  fencepost strata list              List reachable Strata cluster connectors
+  fencepost strata use <name>        Point *.strata.local MagicDNS at the chosen cluster
+  fencepost lb list                  Show live lb-edge allocated ports and VPN endpoints
+  fencepost lb forward [--port N]    Mirror lb-edge allocated ports on local 127.0.0.1
   fencepost version                  Show version and platform
 
 Operator commands (platform admin token via --admin-token or FENCEPOST_ADMIN_TOKEN):
@@ -99,6 +103,10 @@ func run(args []string) error {
 		return cmdTenant(args[1:])
 	case "invite":
 		return cmdInvite(args[1:])
+	case "strata":
+		return cmdStrata(args[1:])
+	case "lb":
+		return cmdLB(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q\n\n%s", args[0], usageText)
 	}

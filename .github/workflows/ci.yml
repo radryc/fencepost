@@ -21,4 +21,6 @@ jobs:
         run: go test -race ./...
       - name: Cross-compile Windows binaries
         run: |
-          GOOS=windows GOARCH=amd64 go build ./cmd/fencepost ./cmd/fencepostd ./cmd/fencepost-control
+          GOOS=windows GOARCH=amd64 go build ./cmd/fencepost ./cmd/fencepostd ./cmd/fencepost-control ./cmd/fencepost-tray ./cmd/fencepost-connector
+      - name: Build connector container image
+        run: docker build -f deploy/docker/connector.Dockerfile -t fencepost-connector:ci .

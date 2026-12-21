@@ -121,6 +121,20 @@ func printDaemonStatus(st *api.DaemonStatus, asJSON bool) {
 	if st.PendingPunches > 0 {
 		fmt.Printf("  Pending punch:  %d signal(s)\n", st.PendingPunches)
 	}
+	if st.ActiveCluster != "" {
+		ip := ""
+		for _, c := range st.StrataClusters {
+			if c.Name == st.ActiveCluster {
+				ip = c.IPv4
+				break
+			}
+		}
+		if ip != "" {
+			fmt.Printf("  Strata cluster: %s (%s)\n", st.ActiveCluster, ip)
+		} else {
+			fmt.Printf("  Strata cluster: %s\n", st.ActiveCluster)
+		}
+	}
 	if st.FastPolling {
 		fmt.Println("  Fast poll:      active (punch rendezvous)")
 	}

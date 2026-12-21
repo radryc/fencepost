@@ -11,7 +11,7 @@ DATE="${FENCEPOST_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 OUT="${FENCEPOST_DIST_DIR:-$ROOT/dist}"
 
 PLATFORMS="linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64"
-COMMANDS="fencepost fencepostd fencepost-control fencepost-tray"
+COMMANDS="fencepost fencepostd fencepost-control fencepost-tray fencepost-connector"
 LDFLAGS="-s -w -X github.com/radryc/fencepost/pkg/version.Version=$VERSION -X github.com/radryc/fencepost/pkg/version.Commit=$COMMIT -X github.com/radryc/fencepost/pkg/version.Date=$DATE"
 
 rm -rf "$OUT"

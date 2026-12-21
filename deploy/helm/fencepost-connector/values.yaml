@@ -1,0 +1,62 @@
+image:
+  repository: ghcr.io/radryc/strata/fencepost-connector
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Control plane and cluster identity (all runtime-configured; no compiled defaults).
+controlUrl: ""
+clusterName: strata-dev
+authKeySecret:
+  name: fencepost-auth-key
+  key: FENCEPOST_AUTH_KEY
+hostname: ""
+discoListen: ":41820"
+advertiseEndpoints: ""
+
+# Optional UDP Service/NodePort for direct LAN/same-host kind traffic.
+service:
+  type: ClusterIP
+  udpPort: 41820
+  nodePort: null
+
+lbEdge:
+  enabled: true
+  registryHttpUrl: "http://lb-edge.strata.svc.cluster.local:18081/services"
+  dialTarget: "lb-edge-headless.strata.svc.cluster.local"
+  account: ""
+  tokenSecret: ""
+  tokenKey: LB_REGISTRY_TOKEN
+  pollInterval: 2s
+
+ingressHost: "ingress-nginx-controller.ingress-nginx.svc.cluster.local"
+
+# staticForwards overrides built-in L4 forwards when non-empty:
+#   - "4317=doctor-ingest.strata.svc.cluster.local:4317"
+staticForwards: []
+
+health:
+  listen: ":41822"
+  livenessPath: /healthz
+  readinessPath: /healthz
+
+# Stateful identity persistence: "secret" (default, minimal RBAC) or "pvc".
+state:
+  persistence: secret
+  secretName: fencepost-connector-state
+  secretKey: state.json
+  pvcSize: 1Gi
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 96Mi
+  limits:
+    memory: 256Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

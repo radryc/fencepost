@@ -11,6 +11,10 @@ const (
 	IPCCommandPing   = "ping"
 	IPCCommandUp     = "up"
 	IPCCommandDown   = "down"
+
+	// IPCCommandStrataUse updates the active Strata cluster whose connector
+	// receives *.strata.local MagicDNS answers.
+	IPCCommandStrataUse = "strata_use"
 )
 
 // Daemon event types published over local IPC for optional UI helpers such as
@@ -78,54 +82,66 @@ type DaemonPeer struct {
 	RTTMs        int        `json:"rttMs,omitempty"`
 	LastProbe    *time.Time `json:"lastProbe,omitempty"`
 	PQEpoch      uint64     `json:"pqEpoch,omitempty"`
+	ClusterName  string     `json:"clusterName,omitempty"`
+}
+
+// StrataCluster is a Strata cluster connector discovered from the netmap.
+type StrataCluster struct {
+	Name              string `json:"name"`
+	IPv4              string `json:"ipv4,omitempty"`
+	ConnectorID       string `json:"connectorId,omitempty"`
+	ConnectorHostname string `json:"connectorHostname,omitempty"`
+	Connectors        int    `json:"connectors,omitempty"`
 }
 
 // DaemonStatus reports the daemon's current enrollment, control-plane sync,
 // MagicDNS, and data-plane state.
 type DaemonStatus struct {
-	Version                  string       `json:"version"`
-	Enrolled                 bool         `json:"enrolled"`
-	ControlURL               string       `json:"controlUrl,omitempty"`
-	TenantID                 string       `json:"tenantId,omitempty"`
-	NetworkID                string       `json:"networkId,omitempty"`
-	NodeID                   string       `json:"nodeId,omitempty"`
-	Hostname                 string       `json:"hostname,omitempty"`
-	IPv4                     string       `json:"ipv4,omitempty"`
-	Domain                   string       `json:"domain,omitempty"`
-	MagicDNSIP               string       `json:"magicDnsIp,omitempty"`
-	ETag                     string       `json:"etag,omitempty"`
-	NetmapVersion            uint64       `json:"netmapVersion"`
-	PolicyVersion            uint64       `json:"policyVersion"`
-	KeyEpoch                 uint64       `json:"keyEpoch"`
-	Peers                    int          `json:"peers"`
-	PeerList                 []DaemonPeer `json:"peerList,omitempty"`
-	Connected                bool         `json:"connected"`
-	Revoked                  bool         `json:"revoked,omitempty"`
-	KeyRejected              bool         `json:"keyRejected,omitempty"`
-	CacheExpired             bool         `json:"cacheExpired,omitempty"`
-	MaxOfflineCacheHours     int          `json:"maxOfflineCacheHours,omitempty"`
-	LastHeartbeat            *time.Time   `json:"lastHeartbeat,omitempty"`
-	LastSync                 *time.Time   `json:"lastSync,omitempty"`
-	LastError                string       `json:"lastError,omitempty"`
-	PendingPunches           int          `json:"pendingPunches"`
-	HeartbeatIntervalSeconds int          `json:"heartbeatIntervalSeconds,omitempty"`
-	MeshRunning              bool         `json:"meshRunning"`
-	DiscoListenAddr          string       `json:"discoListenAddr,omitempty"`
-	Endpoints                []string     `json:"endpoints,omitempty"`
-	ReflexiveEndpoint        string       `json:"reflexiveEndpoint,omitempty"`
-	NATMapping               string       `json:"natMapping,omitempty"`
-	FastPolling              bool         `json:"fastPolling,omitempty"`
-	TUNInterface             string       `json:"tunInterface,omitempty"`
-	Routes                   []string     `json:"routes,omitempty"`
-	ExcludedUplinks          []string     `json:"excludedUplinks,omitempty"`
-	OSConfigError            string       `json:"osConfigError,omitempty"`
-	DataPlaneActive          bool         `json:"dataPlaneActive"`
-	DataPlanePeers           int          `json:"dataPlanePeers,omitempty"`
-	DataPlaneLastError       string       `json:"dataPlaneLastError,omitempty"`
-	DNSListenAddr            string       `json:"dnsListenAddr,omitempty"`
-	DNSRunning               bool         `json:"dnsRunning"`
-	DNSLastError             string       `json:"dnsLastError,omitempty"`
-	DNSDomains               []string     `json:"dnsDomains,omitempty"`
-	DNSConfigError           string       `json:"dnsConfigError,omitempty"`
-	DataPlane                string       `json:"dataPlane"`
+	Version                  string          `json:"version"`
+	Enrolled                 bool            `json:"enrolled"`
+	ControlURL               string          `json:"controlUrl,omitempty"`
+	TenantID                 string          `json:"tenantId,omitempty"`
+	NetworkID                string          `json:"networkId,omitempty"`
+	NodeID                   string          `json:"nodeId,omitempty"`
+	Hostname                 string          `json:"hostname,omitempty"`
+	IPv4                     string          `json:"ipv4,omitempty"`
+	Domain                   string          `json:"domain,omitempty"`
+	MagicDNSIP               string          `json:"magicDnsIp,omitempty"`
+	ETag                     string          `json:"etag,omitempty"`
+	NetmapVersion            uint64          `json:"netmapVersion"`
+	PolicyVersion            uint64          `json:"policyVersion"`
+	KeyEpoch                 uint64          `json:"keyEpoch"`
+	Peers                    int             `json:"peers"`
+	PeerList                 []DaemonPeer    `json:"peerList,omitempty"`
+	Connected                bool            `json:"connected"`
+	Revoked                  bool            `json:"revoked,omitempty"`
+	KeyRejected              bool            `json:"keyRejected,omitempty"`
+	CacheExpired             bool            `json:"cacheExpired,omitempty"`
+	MaxOfflineCacheHours     int             `json:"maxOfflineCacheHours,omitempty"`
+	LastHeartbeat            *time.Time      `json:"lastHeartbeat,omitempty"`
+	LastSync                 *time.Time      `json:"lastSync,omitempty"`
+	LastError                string          `json:"lastError,omitempty"`
+	PendingPunches           int             `json:"pendingPunches"`
+	HeartbeatIntervalSeconds int             `json:"heartbeatIntervalSeconds,omitempty"`
+	MeshRunning              bool            `json:"meshRunning"`
+	DiscoListenAddr          string          `json:"discoListenAddr,omitempty"`
+	Endpoints                []string        `json:"endpoints,omitempty"`
+	ReflexiveEndpoint        string          `json:"reflexiveEndpoint,omitempty"`
+	NATMapping               string          `json:"natMapping,omitempty"`
+	FastPolling              bool            `json:"fastPolling,omitempty"`
+	TUNInterface             string          `json:"tunInterface,omitempty"`
+	Routes                   []string        `json:"routes,omitempty"`
+	ExcludedUplinks          []string        `json:"excludedUplinks,omitempty"`
+	OSConfigError            string          `json:"osConfigError,omitempty"`
+	DataPlaneActive          bool            `json:"dataPlaneActive"`
+	DataPlanePeers           int             `json:"dataPlanePeers,omitempty"`
+	DataPlaneLastError       string          `json:"dataPlaneLastError,omitempty"`
+	DNSListenAddr            string          `json:"dnsListenAddr,omitempty"`
+	DNSRunning               bool            `json:"dnsRunning"`
+	DNSLastError             string          `json:"dnsLastError,omitempty"`
+	DNSDomains               []string        `json:"dnsDomains,omitempty"`
+	DNSConfigError           string          `json:"dnsConfigError,omitempty"`
+	DataPlane                string          `json:"dataPlane"`
+	ActiveCluster            string          `json:"activeCluster,omitempty"`
+	StrataClusters           []StrataCluster `json:"strataClusters,omitempty"`
 }

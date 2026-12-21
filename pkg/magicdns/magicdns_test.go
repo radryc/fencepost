@@ -201,6 +201,53 @@ func TestResolverUpdateAndTTL(t *testing.T) {
 	}
 }
 
+func TestResolverStrataClusterAliases(t *testing.T) {
+	nm := &api.Netmap{
+		Network: api.NetworkInfo{ID: "default", Domain: api.DefaultDomain},
+		Self:    api.NodeView{ID: "laptop", Hostname: "laptop", IPv4: "100.120.0.10", OS: api.OSUbuntu},
+		Peers: []api.NodeView{
+			{ID: "c1", Hostname: "strata-dev-0", IPv4: "100.120.0.20", OS: api.OSK8s, ClusterName: "strata-dev", Tags: []string{"tag:strata-cluster"}},
+			{ID: "c2", Hostname: "prod-eu-0", IPv4: "100.120.0.30", OS: api.OSK8s, ClusterName: "prod-eu", Tags: []string{"tag:strata-cluster"}},
+		},
+		Policy: []byte(`{"strataClusters":{"default":"strata-dev"}}`),
+	}
+	r := NewResolver()
+	r.SetServedDomains([]string{"fp.internal", "strata.local", "strata.internal"})
+	r.UpdateWithStrata(nm, "")
+
+	checkA := func(name, want string) {
+		t.Helper()
+		resp := parseResponse(t, r.Handle(makeQuery(t, 9, name, dnsmessage.TypeA)))
+		if resp.header.RCode != dnsmessage.RCodeSuccess || len(resp.answers) != 1 {
+			t.Fatalf("%s: response = %+v", name, resp)
+		}
+		a, ok := resp.answers[0].Body.(*dnsmessage.AResource)
+		if !ok {
+			t.Fatalf("%s: body = %T", name, resp.answers[0].Body)
+		}
+		if got := net.IPv4(a.A[0], a.A[1], a.A[2], a.A[3]).String(); got != want {
+			t.Fatalf("%s: A = %s, want %s", name, got, want)
+		}
+	}
+	checkA("guardian.strata.local.", "100.120.0.20")
+	checkA("8080.lb.strata.local.", "100.120.0.20")
+	checkA("monofs-router.strata-dev.strata.internal.", "100.120.0.20")
+	checkA("monofs-router.prod-eu.strata.internal.", "100.120.0.30")
+
+	// Switching the active default cluster re-points *.strata.local and keeps
+	// per-cluster *.strata.internal names mapped to their own connectors.
+	r.UpdateWithStrata(nm, "prod-eu")
+	checkA("guardian.strata.local.", "100.120.0.30")
+	checkA("3000.lb.strata.local.", "100.120.0.30")
+	checkA("monofs-router.strata-dev.strata.internal.", "100.120.0.20")
+
+	// Unknown hostnames under strata.local still return NXDOMAIN.
+	resp := parseResponse(t, r.Handle(makeQuery(t, 10, "missing.strata.local.", dnsmessage.TypeA)))
+	if resp.header.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("missing strata host = %+v", resp)
+	}
+}
+
 func TestResolverUpstreamForwarding(t *testing.T) {
 	upstreamAddr, hits := startFakeUpstream(t)
 	r := NewResolver()

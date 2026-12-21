@@ -43,6 +43,9 @@ go test -v ./pkg/policy ./pkg/filter ./pkg/tun ./pkg/ipc
 | `pkg/tun` | TUN route planning, mesh CIDR routes vs per-peer split routes on uplink overlap, DNS plan/search vs routing-only domains, resolvconf fallback/seams, direct resolv.conf backup/restore, invalid interface errors. |
 | `pkg/pqc` | Ephemeral ML-KEM-768 two-phase PSK exchange (`propose`/`ack`/`commit`), deterministic initiator selection, HKDF-SHA3-256 derivation with epoch/previous-PSK binding, key confirmation, idempotent retransmission, tamper rejection and safe fallback to previous PSK, chunking/reassembly and live transport orchestration. |
 | `pkg/telemetry` | OTLP/HTTP JSON metrics export for daemon health, peer paths/RTT, heartbeat/sync ages, DNS/data-plane state. |
+| `pkg/strata` | Strata connector discovery from netmaps, active-cluster selection, default/policy aliases, and per-cluster `*.strata.internal` suffixes. |
+| `pkg/lbedge` | lb-edge `/services` registry parsing/client (bearer auth, account filter, multiple snapshot shapes), HTTP Host/TLS SNI router, ClientHello SNI parser, dynamic TCP listener reconciler/drain proxy, local loopback forwarder. |
+| `pkg/connector` | Unprivileged gateway: auth-key enrollment with `tag:strata-cluster`/cluster label, stateful File/PVC and minimal-RBAC Kubernetes Secret persistence, HTTP Host/SNI/static forwarding, lb-edge poll loop, status endpoint, health probes, identity-preserving restart. |
 | `pkg/tray` | Optional per-user notification helper event cursor/polling, event title/action formatting, desktop notifier selection with headless console fallback. |
 
 ## 2. Fast local end-to-end test (no root required)
@@ -292,15 +295,89 @@ curl -fsS -X PATCH -H "Authorization: Bearer $FENCEPOST_ADMIN_TOKEN" \
 
 Quota rejection shape is verified by automated tests (`tenant_endpoint_quota_exceeded` with `tenantId`, `used`, `limit`, message). Replay protection, ETag/304, cross-tenant isolation, and revocation/key epoch are also automated.
 
-## 7. Cross-platform builds
+## 7. Strata connector, lb-edge & cluster selection
+
+### `fencepost strata list/use`
+
+With a daemon connected to a netmap containing one or more `fencepost-connector` nodes (registered with an auth key carrying `tags: ["tag:strata-cluster"]` and a `clusterName`):
+
+```bash
+fencepost strata list
+# NAME        CONNECTOR             IPV4           CONNECTORS  ACTIVE
+# prod-eu     connector-prod-eu     100.120.0.30   1
+# strata-dev  connector-strata-dev  100.120.0.20   1           *
+
+fencepost strata use prod-eu
+# Strata cluster set to prod-eu (100.120.0.30)
+```
+
+Expected:
+- `*.strata.local` aliases (`guardian`, `monofs`, `doctor`, `authentik`, `lb`, `grafana`, … and wildcard `*.lb.strata.local`) resolve to the active cluster's connector IPv4.
+- `<svc>.<cluster>.strata.internal` resolves to that specific cluster's connector IPv4, so primary/secondary cluster names keep working regardless of the active default cluster.
+- The active selection is persisted in `config.yaml` (`activeCluster`) and applied live through `fencepostd` IPC (the CLI falls back to persisted config if the daemon is not running).
+
+### `fencepost-connector`
+
+Run the standalone gateway tests and build:
+
+```bash
+go test -v ./pkg/lbedge ./pkg/connector ./pkg/strata ./pkg/daemon
+go build -o /tmp/fencepost-connector ./cmd/fencepost-connector
+```
+
+Create a pre-auth key for the cluster (reusable, tagged `tag:strata-cluster` with `clusterName`), then start the connector configured with the operator's control URL and an optional lb-edge registry:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $FENCEPOST_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"reusable":true,"tags":["tag:strata-cluster"],"clusterName":"strata-dev"}' \
+  "$CTRL/v1/tenants/acme/auth-keys"
+
+FENCEPOST_CONTROL_URL="$CTRL" FENCEPOST_AUTH_KEY="fpsk_..." \
+/tmp/fencepost-connector \
+  --state-dir /tmp/fp-connector \
+  --cluster-name strata-dev \
+  --disco-listen 127.0.0.1:41821 \
+  --advertise-endpoints 127.0.0.1:41821 \
+  --lb-registry http://127.0.0.1:18081/services \
+  --lb-dial 127.0.0.1 \
+  --ingress ingress-nginx-controller.ingress-nginx.svc.cluster.local \
+  --health-listen 127.0.0.1:41822
+```
+
+Expected behavior:
+- First start enrolls a `k8s` node with `tag:strata-cluster`, the cluster name, a persistent identity, and consumes one tenant endpoint slot.
+- Restarting with the same state directory (or the same Kubernetes Secret with `--state-secret <name>`) reuses the same `nodeId`, `100.120.x.y` address, and quota slot. The Helm chart under `deploy/helm/fencepost-connector/` defaults to a namespace-scoped ServiceAccount/Role limited to that single Secret, `strategy: Recreate`, no `hostNetwork`, no `hostPath`, and no privileged containers.
+- The gateway listens on VPN port `:80` (`HTTP Host` routing for `<port>.lb.strata.local` / `<service>.lb.strata.local` to lb-edge, remaining `*.strata.local` hosts to Ingress, and `/.fencepost/lb/services` status JSON) and VPN port `:443` (TLS SNI passthrough only for lb-edge services marked `TLS: true`, otherwise Ingress).
+- `GET /healthz` on `--health-listen` reports node/cluster/IPv4, active lb-edge service count/ports, and the last registry poll error.
+- `--lb-account <tenant>` filters exposed lb-edge services by account; `--lb-registry off` disables polling and enables the built-in static forwards for `monofs-router`, `guardiand`, and `doctor-query` in addition to `doctor-ingest` and `atlasd`.
+- Dynamic lb-edge listeners are reserved against ports `80, 443, 4317, 4318, 30089` and proxy raw TCP into lb-edge's proxy listener (headless pod IP or `127.0.0.1` sidecar), preserving drains/round-robin/circuit-breaking/metrics. The automated tests use fake listeners and httptest backends to verify HTTP Host routing, SNI passthrough, account filtering, listener removal/drain, and restart identity; the live Kubernetes pod and real `lb-edge` process are not run in unit tests.
+
+### `fencepost lb list/forward`
+
+From a client on the mesh with the active cluster selected:
+
+```bash
+fencepost lb list
+# SERVICE  PORT   PROTOCOL  ENDPOINT              ACCOUNT  TLS  BACKENDS
+# web      10001  tcp       100.120.0.20:10001    acme         10.0.0.5:8080
+# secure   18443  tcp       100.120.0.20:18443    acme     yes 10.0.0.6:8443
+
+fencepost lb forward --port 10001
+# Forwarding 127.0.0.1:10001 -> 100.120.0.20:10001 (web)
+```
+
+`fencepost lb list` queries the active connector's VPN HTTP status endpoint `/.fencepost/lb/services` (over `--cluster`, `--connector`, or `--status-url` override); `fencepost lb forward` mirrors the requested allocated ports (or all when `--port` is omitted) on local `--listen` (default `127.0.0.1`) and runs until interrupted. The automated tests cover the status URL resolution, snapshot fetching, registry parsing, SNI parsing, and proxy/forwarder behavior; the CLI loop itself is exercised manually with a live cluster.
+
+## 8. Cross-platform builds
 
 ```bash
 ./scripts/build-all.sh
 ```
 
-Produces Linux (`amd64`, `arm64`), Windows (`amd64`, `arm64`), and macOS (`amd64`, `arm64`) archives in `dist/` containing `fencepost`, `fencepostd`, `fencepost-control`, and the optional `fencepost-tray` helper, plus `SHA256SUMS`. Override `FENCEPOST_VERSION`, `FENCEPOST_COMMIT`, `FENCEPOST_DATE`, or `FENCEPOST_DIST_DIR` as needed.
+Produces Linux (`amd64`, `arm64`), Windows (`amd64`, `arm64`), and macOS (`amd64`, `arm64`) archives in `dist/` containing `fencepost`, `fencepostd`, `fencepost-control`, `fencepost-tray`, and `fencepost-connector`, plus `SHA256SUMS`. Override `FENCEPOST_VERSION`, `FENCEPOST_COMMIT`, `FENCEPOST_DATE`, or `FENCEPOST_DIST_DIR` as needed.
 
-## 8. Fuzzing/race/stress checks
+## 9. Fuzzing/race/stress checks
 
 ```bash
 # Race detector across all packages
@@ -314,12 +391,12 @@ go test -race -count=10 ./pkg/daemon -run 'TestDaemonMesh|TestDaemonTwoPhase'
 go test -race -count=10 ./pkg/wgengine -run TestEngineWireGuard
 ```
 
-## 9. Known test limitations
+## 10. Known test limitations
 
 - Windows service wrapper, named-pipe IPC transport, and Wintun creation are cross-compiled in CI/build checks, but Windows runtime behavior (NRPT split-DNS, Windows route configuration, service installation, firewall) is not yet tested end-to-end.
 - Real systemd-resolved D-Bus calls cannot be exercised without a running system bus; the `resolvconf` fallback is covered by tests and the D-Bus path should be validated on a systemd host as in section 4.
 - Direct managed `/etc/resolv.conf` fallback is unit-tested with temporary files (atomic backup/restore and symlink refusal); exercise it end-to-end only on a disposable host/namespace because it rewrites the resolver config while active.
 - Real TUN tests require root/CAP_NET_ADMIN and are not part of the unprivileged unit suite; the WireGuard data path is covered in userspace by `TestEngineWireGuardDataPlaneOverMagicSock`, and the TUN/route/DNS integration can be exercised in an unprivileged user+network namespace as shown in section 4.
-- Relay fallback, connector, `lb-edge`/Strata CLI integration, Firestore store, Firebase browser popup auth, packaging tool execution, Windows firewall runtime validation, and tray helper are future milestones and not covered yet.
+- Relay fallback (`/v1/relay/ws`), Firestore store, Firebase browser popup auth, packaging tool execution (nfpm/WiX/MSI), Windows firewall runtime validation, Linux kernel WireGuard fast path, exit nodes, and key transparency log are future milestones and not covered yet. The connector and Strata CLI/lb-edge integration are implemented in-process and unit/integration tested with httptest/fake listeners; the lb-edge registry integration polls its documented HTTP `GET /services` API (the gRPC `ListServices` transport is not implemented), and a live Kubernetes `lb-edge` deployment and Helm install are not exercised in CI.
 - PQ-PSK: chunked authenticated UDP transport orchestration is implemented over the mesh payload channel (`propose`/`ack`/`commit`), commits install rotated preshared keys into WireGuard, retries are idempotent, and periodic rotation is controlled by `--pq-rotation-interval` (`FENCEPOST_PQ_ROTATION_INTERVAL`, default `10m`, `off` disables). Tests cover chunk reassembly, live two-daemon rotation, tamper rejection, and WireGuard PSK retention.
 - OTLP telemetry can be enabled with `--otlp-endpoint http://collector:4318` (or `FENCEPOST_OTLP_ENDPOINT`) and `--otlp-interval 30s`; tests cover payload structure and daemon export wiring. Android (Phase 5) is intentionally out of scope for now.

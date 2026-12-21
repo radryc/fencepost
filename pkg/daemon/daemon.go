@@ -24,6 +24,7 @@ import (
 	"github.com/radryc/fencepost/pkg/keys"
 	"github.com/radryc/fencepost/pkg/magicdns"
 	"github.com/radryc/fencepost/pkg/pqc"
+	"github.com/radryc/fencepost/pkg/strata"
 	"github.com/radryc/fencepost/pkg/telemetry"
 	tunpkg "github.com/radryc/fencepost/pkg/tun"
 	"github.com/radryc/fencepost/pkg/version"
@@ -49,6 +50,7 @@ type Options struct {
 	EndpointDebounce     time.Duration
 	DiscoProbeTimeout    time.Duration
 	PortMapping          bool
+	AdvertiseEndpoints   []string // optional extra reachable UDP endpoints published to the control plane
 	FastPollInterval     time.Duration
 	PunchLeadTime        time.Duration
 	TUNName              string // TUN/Wintun interface name; "" / "off" disables the data plane
@@ -226,9 +228,59 @@ func (d *Daemon) loadInitialState() {
 	}
 	d.applyConfig(cfg)
 	if nm, err := client.LoadCache(d.paths.CachePath); err == nil && nm != nil {
-		d.resolver.Update(nm)
 		d.applyNetmap(nm)
 	}
+}
+
+// UseStrataCluster selects the Strata cluster that receives *.strata.local
+// MagicDNS answers, persists the preference, and updates the resolver live.
+func (d *Daemon) UseStrataCluster(name string) (api.DaemonStatus, error) {
+	name = strings.TrimSpace(name)
+	nm := d.getNetmap()
+	if nm == nil {
+		return d.Status(), errors.New("no netmap cached yet; wait for a sync before selecting a Strata cluster")
+	}
+	clusters := strata.Clusters(nm)
+	selected, ok := strata.FindCluster(clusters, name)
+	if !ok {
+		names := make([]string, 0, len(clusters))
+		for _, c := range clusters {
+			names = append(names, c.Name)
+		}
+		if len(names) == 0 {
+			return d.Status(), errors.New("no Strata cluster connectors are present in the current netmap")
+		}
+		return d.Status(), fmt.Errorf("unknown Strata cluster %q (available: %s)", name, strings.Join(names, ", "))
+	}
+	d.syncMu.Lock()
+	cfg, err := client.LoadConfig(d.paths.ConfigPath)
+	if err != nil {
+		d.syncMu.Unlock()
+		if os.IsNotExist(err) {
+			return d.Status(), errors.New("not enrolled yet")
+		}
+		return d.Status(), err
+	}
+	cfg.ActiveCluster = selected.Name
+	if err := client.SaveConfig(d.paths.ConfigPath, cfg); err != nil {
+		d.syncMu.Unlock()
+		return d.Status(), fmt.Errorf("save active cluster: %w", err)
+	}
+	d.syncMu.Unlock()
+	d.mu.Lock()
+	d.status.ActiveCluster = selected.Name
+	d.mu.Unlock()
+	d.resolver.UpdateWithStrata(nm, selected.Name)
+	return d.Status(), nil
+}
+
+func clusterIPv4(clusters []api.StrataCluster, name string) string {
+	for _, c := range clusters {
+		if c.Name == name {
+			return c.IPv4
+		}
+	}
+	return ""
 }
 
 // Resolver exposes the MagicDNS resolver for tests or embedding.
@@ -255,13 +307,16 @@ func (d *Daemon) Status() api.DaemonStatus {
 		t := *d.status.LastSync
 		st.LastSync = &t
 	}
+	if d.status.StrataClusters != nil {
+		st.StrataClusters = append([]api.StrataCluster(nil), d.status.StrataClusters...)
+	}
 	st.FastPolling = d.now().Before(d.fastPollUntil)
 	d.mu.RUnlock()
 
 	if mesh := d.meshPtr(); mesh != nil {
 		st.MeshRunning = true
 		st.DiscoListenAddr = mesh.LocalAddr().String()
-		st.Endpoints = mesh.Endpoints()
+		st.Endpoints = dedupeEndpoints(append(mesh.Endpoints(), d.opts.AdvertiseEndpoints...))
 		if refl := mesh.ReflexiveEndpoint(); refl.IsValid() {
 			st.ReflexiveEndpoint = refl.String()
 		}
@@ -936,7 +991,7 @@ func (d *Daemon) publishEndpoints(ctx context.Context, cl *client.Client, cfg *c
 	if mesh == nil {
 		return nil
 	}
-	eps := mesh.Endpoints()
+	eps := dedupeEndpoints(append(mesh.Endpoints(), d.opts.AdvertiseEndpoints...))
 	if len(eps) == 0 {
 		return nil
 	}
@@ -1157,6 +1212,20 @@ func (d *Daemon) clearFastPoll() {
 	d.mu.Unlock()
 }
 
+func dedupeEndpoints(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, ep := range in {
+		ep = strings.TrimSpace(ep)
+		if ep == "" || seen[ep] {
+			continue
+		}
+		seen[ep] = true
+		out = append(out, ep)
+	}
+	return out
+}
+
 func equalStringSlices(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -1233,6 +1302,17 @@ func (d *Daemon) handleIPC(ctx context.Context, req api.IPCRequest) api.IPCRespo
 			return api.IPCResponse{OK: false, Error: "not enrolled yet: run `fencepost join <invite-link>` first", Status: &st}
 		}
 		return api.IPCResponse{OK: true, Message: "mesh metadata refreshed; " + st.DataPlane, Status: &st}
+	case api.IPCCommandStrataUse:
+		target := strings.TrimSpace(req.Target)
+		if target == "" {
+			st := d.Status()
+			return api.IPCResponse{OK: false, Error: "strata use requires a cluster name", Status: &st}
+		}
+		st, err := d.UseStrataCluster(target)
+		if err != nil {
+			return api.IPCResponse{OK: false, Error: d.formatError(err), Status: &st}
+		}
+		return api.IPCResponse{OK: true, Message: fmt.Sprintf("Strata cluster set to %s (%s)", st.ActiveCluster, clusterIPv4(st.StrataClusters, st.ActiveCluster)), Status: &st}
 	case api.IPCCommandDown:
 		d.disconnect(d.now().UTC())
 		st := d.Status()
@@ -1445,6 +1525,9 @@ func (d *Daemon) applyConfig(cfg *client.Config) {
 	st.Domain = cfg.Domain
 	st.MagicDNSIP = cfg.MagicDNSIP
 	st.ETag = cfg.LastETag
+	if cfg.ActiveCluster != "" {
+		st.ActiveCluster = cfg.ActiveCluster
+	}
 	st.HeartbeatIntervalSeconds = cfg.HeartbeatIntervalSeconds
 	st.MaxOfflineCacheHours = cfg.MaxOfflineCacheHours
 	if !cfg.LastSync.IsZero() {
@@ -1456,18 +1539,36 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 	peers := make([]api.DaemonPeer, 0, len(nm.Peers))
 	for _, p := range nm.Peers {
 		peers = append(peers, api.DaemonPeer{
-			ID:        p.ID,
-			Hostname:  p.Hostname,
-			IPv4:      p.IPv4,
-			IPv6:      p.IPv6,
-			OS:        p.OS,
-			Tags:      append([]string(nil), p.Tags...),
-			Endpoints: append([]string(nil), p.Endpoints...),
+			ID:          p.ID,
+			Hostname:    p.Hostname,
+			IPv4:        p.IPv4,
+			IPv6:        p.IPv6,
+			OS:          p.OS,
+			Tags:        append([]string(nil), p.Tags...),
+			Endpoints:   append([]string(nil), p.Endpoints...),
+			ClusterName: p.ClusterName,
+		})
+	}
+	clusters := strata.Clusters(nm)
+	d.mu.RLock()
+	selectedCluster := d.status.ActiveCluster
+	d.mu.RUnlock()
+	activeCluster := strata.ResolveActive(nm, selectedCluster)
+	clusterInfo := make([]api.StrataCluster, 0, len(clusters))
+	for _, c := range clusters {
+		clusterInfo = append(clusterInfo, api.StrataCluster{
+			Name:              c.Name,
+			IPv4:              c.IPv4,
+			ConnectorID:       c.ConnectorID,
+			ConnectorHostname: c.ConnectorHostname,
+			Connectors:        c.Connectors,
 		})
 	}
 	d.mu.Lock()
 	st := &d.status
 	d.netmap = nm
+	st.ActiveCluster = activeCluster
+	st.StrataClusters = clusterInfo
 	if nm.ETag != "" {
 		st.ETag = nm.ETag
 	}
@@ -1496,6 +1597,7 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 		mesh.UpdateNetmap(nm)
 	}
 	d.resolver.SetServedDomains(servedDomainsForNetmap(nm))
+	d.resolver.UpdateWithStrata(nm, activeCluster)
 	d.updateEngineNetmap(nm)
 	d.syncPQPeers(nm)
 	d.ensurePQRotations()
@@ -1654,6 +1756,8 @@ func (d *Daemon) setUnenrolled() {
 	d.status.LastError = ""
 	d.status.PendingPunches = 0
 	d.status.HeartbeatIntervalSeconds = 0
+	d.status.ActiveCluster = ""
+	d.status.StrataClusters = nil
 	d.fastPollUntil = time.Time{}
 	d.lastPublishedEndpoints = nil
 	d.netmap = nil
