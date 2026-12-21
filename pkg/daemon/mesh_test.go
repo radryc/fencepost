@@ -171,6 +171,43 @@ func TestDaemonMeshPingAndPunchInitiation(t *testing.T) {
 	}
 }
 
+func TestDaemonPQRotationOverMesh(t *testing.T) {
+	controlURL, _, token := startControl(t, 3)
+	dirA, dirB := t.TempDir(), t.TempDir()
+	nodeA := enrollNode(t, controlURL, token, dirA, "pq-alpha")
+	nodeB := enrollNode(t, controlURL, token, dirB, "pq-beta")
+	optsA := meshOptions(dirA)
+	optsB := meshOptions(dirB)
+	optsA.PQRotationInterval = time.Hour
+	optsB.PQRotationInterval = time.Hour
+	sockA, stopA := startTestDaemon(t, optsA)
+	sockB, stopB := startTestDaemon(t, optsB)
+
+	waitFor(t, "PQ PSK epoch committed on both daemons", func() bool {
+		ra := tryIPCStatus(sockA)
+		rb := tryIPCStatus(sockB)
+		if ra == nil || rb == nil || ra.Status == nil || rb.Status == nil {
+			return false
+		}
+		pa, okA := findPeer(ra.Status, nodeB.id.NodeID)
+		pb, okB := findPeer(rb.Status, nodeA.id.NodeID)
+		return okA && okB && pa.PQEpoch >= 1 && pb.PQEpoch >= 1
+	})
+	ra := tryIPCStatus(sockA)
+	rb := tryIPCStatus(sockB)
+	pa, _ := findPeer(ra.Status, nodeB.id.NodeID)
+	pb, _ := findPeer(rb.Status, nodeA.id.NodeID)
+	if pa.PQEpoch != pb.PQEpoch {
+		t.Fatalf("PQ epochs diverged: A peer epoch=%d B peer epoch=%d", pa.PQEpoch, pb.PQEpoch)
+	}
+	if err := stopA(); err != nil {
+		t.Fatalf("stop A: %v", err)
+	}
+	if err := stopB(); err != nil {
+		t.Fatalf("stop B: %v", err)
+	}
+}
+
 func TestDaemonTwoPhasePunchProbesBothPeers(t *testing.T) {
 	ctx := context.Background()
 	controlURL, _, token := startControl(t, 5)

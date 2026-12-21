@@ -54,6 +54,7 @@ type Config struct {
 	Logger             *slog.Logger
 	Now                func() time.Time
 	OnUpdate           func() // called after the published endpoint list changes
+	OnPeerMessage      func(peerID string, msg disco.Message)
 }
 
 // PeerInfo is the netmap-derived data needed to probe a peer.
@@ -859,8 +860,87 @@ func (m *MagicSock) handleDisco(packet []byte, from net.Addr) bool {
 		if conn := m.conn; conn != nil {
 			_, _ = conn.WriteTo(out, net.UDPAddrFromAddrPort(fromAP))
 		}
+	case disco.TypePayload:
+		m.mu.Lock()
+		peerID, known := m.discoToPeer[senderPub]
+		if known {
+			path := m.paths[peerID]
+			path.LastRecv = now
+			if path.Endpoint == "" {
+				path.Endpoint = fromAP.String()
+				path.Type = classifyEndpoint(fromAP.Addr())
+			}
+			m.paths[peerID] = path
+		}
+		cb := m.cfg.OnPeerMessage
+		m.mu.Unlock()
+		if known && cb != nil {
+			cb(peerID, msg)
+		}
 	}
 	return true
+}
+
+// SendPeerMessage sends an authenticated payload message to a known peer over
+// the currently known candidate endpoints.
+func (m *MagicSock) SendPeerMessage(peerID string, msg disco.Message) error {
+	m.mu.RLock()
+	peer, ok := m.peers[peerID]
+	existing := m.paths[peerID]
+	conn := m.conn
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("wgengine: unknown peer %q", peerID)
+	}
+	if !peer.HasDiscoKey {
+		return fmt.Errorf("wgengine: peer %q has no usable DiscoKey", peerID)
+	}
+	if msg.Type == "" {
+		msg.Type = disco.TypePayload
+	}
+	if msg.NodeID == "" {
+		msg.NodeID = m.cfg.NodeID
+	}
+	if msg.TxID == "" {
+		var raw [8]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return err
+		}
+		msg.TxID = hex.EncodeToString(raw[:])
+	}
+	msg.SentUnixMs = m.cfg.Now().UnixMilli()
+	packet, err := m.endpoint.Seal(peer.DiscoPub, msg)
+	if err != nil {
+		return err
+	}
+	var raws []string
+	if existing.Endpoint != "" {
+		raws = append(raws, existing.Endpoint)
+	}
+	raws = append(raws, peer.Endpoints...)
+	candidates := parseCandidateEndpoints(raws)
+	if len(candidates) == 0 {
+		return fmt.Errorf("wgengine: no endpoints known for peer %q", peerID)
+	}
+	if conn == nil {
+		return net.ErrClosed
+	}
+	var lastErr error
+	sent := 0
+	for _, dst := range candidates {
+		if _, err := conn.WriteTo(packet, net.UDPAddrFromAddrPort(dst)); err != nil {
+			lastErr = err
+			continue
+		}
+		sent++
+	}
+	if sent == 0 {
+		if lastErr == nil {
+			lastErr = errors.New("no endpoint accepted packet")
+		}
+		return fmt.Errorf("wgengine: send payload to %s: %w", peerID, lastErr)
+	}
+	return nil
 }
 
 // ProbePeer sends authenticated Disco Pings to all known endpoints for nodeID

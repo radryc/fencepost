@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,9 +19,11 @@ import (
 
 	"github.com/radryc/fencepost/pkg/api"
 	"github.com/radryc/fencepost/pkg/client"
+	"github.com/radryc/fencepost/pkg/disco"
 	"github.com/radryc/fencepost/pkg/ipc"
 	"github.com/radryc/fencepost/pkg/keys"
 	"github.com/radryc/fencepost/pkg/magicdns"
+	"github.com/radryc/fencepost/pkg/pqc"
 	"github.com/radryc/fencepost/pkg/telemetry"
 	tunpkg "github.com/radryc/fencepost/pkg/tun"
 	"github.com/radryc/fencepost/pkg/version"
@@ -53,6 +56,7 @@ type Options struct {
 	OTLPEndpoint         string // optional OTLP/HTTP metrics collector URL
 	OTLPInterval         time.Duration
 	OTLPExporter         *telemetry.Exporter                                   // optional test/embedding hook
+	PQRotationInterval   time.Duration                                         // periodic preshared-key rotation; 0 uses 10m, <0 disables
 	NewEngine            func(wgengine.EngineConfig) (*wgengine.Engine, error) // optional test/embedding hook
 	HeartbeatInterval    time.Duration
 	MapRefreshInterval   time.Duration
@@ -85,6 +89,10 @@ type Daemon struct {
 	meshMu     sync.Mutex
 	mesh       *wgengine.MagicSock
 	meshNodeID string
+
+	pqMu     sync.Mutex
+	pq       *pqc.Transport
+	pqNodeID string
 
 	dnsMu              sync.Mutex
 	dnsStarted         bool
@@ -128,6 +136,9 @@ func New(opts Options) (*Daemon, error) {
 	}
 	if opts.OTLPInterval <= 0 {
 		opts.OTLPInterval = 30 * time.Second
+	}
+	if opts.PQRotationInterval == 0 {
+		opts.PQRotationInterval = 10 * time.Minute
 	}
 	if opts.NewEngine == nil {
 		opts.NewEngine = wgengine.NewEngine
@@ -278,6 +289,12 @@ func (d *Daemon) Status() api.DaemonStatus {
 		st.DNSDomains = eng.SplitDNSDomains()
 		st.DNSConfigError = eng.DNSConfigError()
 	}
+	if pq := d.pqPtr(); pq != nil {
+		epochs := pq.Epochs()
+		for i := range st.PeerList {
+			st.PeerList[i].PQEpoch = epochs[st.PeerList[i].ID]
+		}
+	}
 	return st
 }
 
@@ -324,6 +341,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.opts.OTLPEndpoint != "" || d.opts.OTLPExporter != nil {
 		wg.Add(1)
 		go d.telemetryLoop(runCtx, &wg)
+	}
+	if d.opts.PQRotationInterval > 0 {
+		wg.Add(1)
+		go d.pqRotationLoop(runCtx, &wg)
 	}
 
 	for {
@@ -631,6 +652,7 @@ func (d *Daemon) ensureDataPlane(id *keys.Identity, mesh *wgengine.MagicSock) *w
 			d.log.Debug("initial WireGuard peer configuration failed", "error", err)
 		}
 	}
+	d.applyPQKeysToEngine(e)
 	return e
 }
 
@@ -642,6 +664,7 @@ func (d *Daemon) updateEngineNetmap(nm *api.Netmap) {
 	if err := eng.UpdateNetmap(nm); err != nil {
 		d.log.Debug("WireGuard netmap update failed", "error", err)
 	}
+	d.applyPQKeysToEngine(eng)
 }
 
 func (d *Daemon) updateEnginePeerEndpoint(peerID, endpoint string) {
@@ -652,6 +675,194 @@ func (d *Daemon) updateEnginePeerEndpoint(peerID, endpoint string) {
 	if err := eng.SetPeerEndpoint(peerID, endpoint); err != nil {
 		d.log.Debug("WireGuard endpoint update failed", "peer", peerID, "error", err)
 	}
+}
+
+func (d *Daemon) pqPtr() *pqc.Transport {
+	d.pqMu.Lock()
+	defer d.pqMu.Unlock()
+	return d.pq
+}
+
+func (d *Daemon) closePQ() {
+	d.pqMu.Lock()
+	d.pq = nil
+	d.pqNodeID = ""
+	d.pqMu.Unlock()
+}
+
+func (d *Daemon) ensurePQ(id *keys.Identity) *pqc.Transport {
+	d.pqMu.Lock()
+	defer d.pqMu.Unlock()
+	if d.pq != nil && d.pqNodeID == id.NodeID {
+		return d.pq
+	}
+	pub := id.NodeKey().PublicKey().Bytes()
+	var local [32]byte
+	copy(local[:], pub)
+	t := pqc.NewTransport(local, d.sendPQChunk, d.onPQCommit)
+	d.pq = t
+	d.pqNodeID = id.NodeID
+	return t
+}
+
+func (d *Daemon) sendPQChunk(peerID string, chunk pqc.Chunk) error {
+	mesh := d.meshPtr()
+	if mesh == nil {
+		return errors.New("mesh socket unavailable")
+	}
+	msg := disco.Message{
+		Type:         disco.TypePayload,
+		PayloadKind:  string(chunk.Type),
+		PayloadEpoch: chunk.Epoch,
+		PayloadSeq:   chunk.Seq,
+		PayloadTotal: chunk.Total,
+		PayloadData:  append([]byte(nil), chunk.Data...),
+	}
+	return mesh.SendPeerMessage(peerID, msg)
+}
+
+func (d *Daemon) handlePQDiscoMessage(peerID string, msg disco.Message) {
+	if msg.Type != disco.TypePayload {
+		return
+	}
+	kind := pqc.MessageType(msg.PayloadKind)
+	switch kind {
+	case pqc.TypePropose, pqc.TypeAck, pqc.TypeCommit:
+	default:
+		return
+	}
+	pq := d.pqPtr()
+	if pq == nil {
+		return
+	}
+	if err := pq.HandleChunk(peerID, pqc.Chunk{
+		Type: kind, Epoch: msg.PayloadEpoch, Seq: msg.PayloadSeq, Total: msg.PayloadTotal,
+		Data: append([]byte(nil), msg.PayloadData...),
+	}); err != nil {
+		d.log.Debug("PQ handshake chunk failed", "peer", peerID, "error", err)
+	}
+}
+
+func (d *Daemon) onPQCommit(peerID string, psk [32]byte, epoch uint64) {
+	d.log.Debug("PQ preshared key committed", "peer", peerID, "epoch", epoch)
+	if eng := d.enginePtr(); eng != nil {
+		if err := eng.SetPeerPSK(peerID, psk); err != nil {
+			d.log.Debug("apply PQ preshared key failed", "peer", peerID, "error", err)
+		}
+	}
+}
+
+func (d *Daemon) applyPQKeysToEngine(eng *wgengine.Engine) {
+	pq := d.pqPtr()
+	if pq == nil || eng == nil {
+		return
+	}
+	for peerID := range pq.Epochs() {
+		if psk, epoch, ok := pq.ActivePSK(peerID); ok && epoch > 0 {
+			if err := eng.SetPeerPSK(peerID, psk); err != nil {
+				d.log.Debug("apply PQ preshared key failed", "peer", peerID, "error", err)
+			}
+		}
+	}
+}
+
+func (d *Daemon) syncPQPeers(nm *api.Netmap) {
+	pq := d.pqPtr()
+	if pq == nil || nm == nil {
+		return
+	}
+	desired := make(map[string]bool, len(nm.Peers))
+	for _, p := range nm.Peers {
+		key, ok := decodeNodeKey(p.NodeKey)
+		if !ok {
+			continue
+		}
+		desired[p.ID] = true
+		var psk [32]byte
+		var epoch uint64
+		if eng := d.enginePtr(); eng != nil {
+			if got, ok := eng.PeerPSK(p.ID); ok {
+				psk = got
+				if _, e, ok := pq.ActivePSK(p.ID); ok {
+					epoch = e
+				}
+			}
+		}
+		if err := pq.RegisterPeer(p.ID, key, psk, epoch); err != nil {
+			d.log.Debug("PQ peer registration failed", "peer", p.ID, "error", err)
+		}
+	}
+	for id := range pq.Epochs() {
+		if !desired[id] {
+			pq.RemovePeer(id)
+		}
+	}
+}
+
+func (d *Daemon) ensurePQRotations() {
+	pq := d.pqPtr()
+	if pq == nil {
+		return
+	}
+	nm := d.getNetmap()
+	if nm == nil {
+		return
+	}
+	for _, p := range nm.Peers {
+		if !pq.IsInitiator(p.ID) {
+			continue
+		}
+		if err := pq.EnsureRotation(p.ID); err != nil {
+			if !strings.Contains(err.Error(), "no endpoints") {
+				d.log.Debug("PQ rotation drive failed", "peer", p.ID, "error", err)
+			}
+		}
+	}
+}
+
+func (d *Daemon) pqRotationLoop(ctx context.Context, wg *sync.WaitGroup) {
+	defer wg.Done()
+	interval := d.opts.PQRotationInterval
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pq := d.pqPtr()
+			if pq == nil {
+				continue
+			}
+			for peerID := range pq.Epochs() {
+				if !pq.IsInitiator(peerID) {
+					continue
+				}
+				if err := pq.Rotate(peerID); err != nil {
+					d.log.Debug("PQ rotation failed", "peer", peerID, "error", err)
+				}
+			}
+		}
+	}
+}
+
+func decodeNodeKey(s string) ([32]byte, bool) {
+	var out [32]byte
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return out, false
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+		raw, err := enc.DecodeString(s)
+		if err == nil && len(raw) == 32 {
+			copy(out[:], raw)
+			return out, true
+		}
+	}
+	return out, false
 }
 
 func (d *Daemon) backgroundContext() context.Context {
@@ -683,6 +894,7 @@ func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MagicSock, error) {
 		d.mesh = nil
 		d.meshNodeID = ""
 	}
+	d.ensurePQ(id)
 	m, err := wgengine.New(wgengine.Config{
 		NodeID:           id.NodeID,
 		DiscoKey:         id.DiscoKey(),
@@ -699,6 +911,9 @@ func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MagicSock, error) {
 			case d.endpointUpdateCh <- struct{}{}:
 			default:
 			}
+		},
+		OnPeerMessage: func(peerID string, msg disco.Message) {
+			go d.handlePQDiscoMessage(peerID, msg)
 		},
 	})
 	if err != nil {
@@ -738,6 +953,7 @@ func (d *Daemon) publishEndpoints(ctx context.Context, cl *client.Client, cfg *c
 	d.lastPublishedEndpoints = append([]string(nil), eps...)
 	d.mu.Unlock()
 	d.schedulePeerReprobes(mesh)
+	d.ensurePQRotations()
 	return nil
 }
 
@@ -1098,6 +1314,7 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 			d.log.Debug("publish endpoints failed", "error", d.formatError(err))
 		}
 		d.ensureDataPlane(id, mesh)
+		d.syncPQPeers(d.getNetmap())
 	}
 
 	hbCtx, hbCancel := context.WithTimeout(ctx, 15*time.Second)
@@ -1134,6 +1351,7 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 	if mesh != nil && len(hb.PendingPunches) > 0 {
 		d.handlePendingPunches(ctx, cl, cfg, hb, mesh)
 	}
+	d.ensurePQRotations()
 	return nil
 }
 
@@ -1279,6 +1497,8 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 	}
 	d.resolver.SetServedDomains(servedDomainsForNetmap(nm))
 	d.updateEngineNetmap(nm)
+	d.syncPQPeers(nm)
+	d.ensurePQRotations()
 }
 
 func (d *Daemon) markHeartbeatSuccess(hb *api.HeartbeatResponse, now time.Time) {
@@ -1440,6 +1660,7 @@ func (d *Daemon) setUnenrolled() {
 	d.mu.Unlock()
 	d.closeDataPlane()
 	d.closeMesh()
+	d.closePQ()
 }
 
 func timePtr(t time.Time) *time.Time {

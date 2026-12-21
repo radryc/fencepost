@@ -77,6 +77,7 @@ type DaemonPeer struct {
 	PathEndpoint string     `json:"pathEndpoint,omitempty"`
 	RTTMs        int        `json:"rttMs,omitempty"`
 	LastProbe    *time.Time `json:"lastProbe,omitempty"`
+	PQEpoch      uint64     `json:"pqEpoch,omitempty"`
 }
 
 // DaemonStatus reports the daemon's current enrollment, control-plane sync,

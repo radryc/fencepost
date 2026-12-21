@@ -27,6 +27,9 @@ const (
 	TypePing = "ping"
 	// TypePong is the probe response message type.
 	TypePong = "pong"
+	// TypePayload carries opaque authenticated application payloads (for
+	// example chunked post-quantum key-rotation messages).
+	TypePayload = "payload"
 
 	headerSize    = 1 + 32 + 24
 	maxPacketSize = 4096
@@ -40,6 +43,13 @@ type Message struct {
 	TxID       string `json:"txId"`
 	InReplyTo  string `json:"inReplyTo,omitempty"`
 	SentUnixMs int64  `json:"sentUnixMs,omitempty"`
+
+	// Optional chunked application payload fields used with TypePayload.
+	PayloadKind  string `json:"payloadKind,omitempty"`
+	PayloadEpoch uint64 `json:"payloadEpoch,omitempty"`
+	PayloadSeq   int    `json:"payloadSeq,omitempty"`
+	PayloadTotal int    `json:"payloadTotal,omitempty"`
+	PayloadData  []byte `json:"payloadData,omitempty"`
 }
 
 // Endpoint holds a node's DiscoKey pair and signs/verifies Disco probes.
@@ -75,7 +85,7 @@ func (e *Endpoint) PublicKey() [32]byte { return e.pub }
 
 // ValidateMessage checks the structural invariants of a Disco message.
 func ValidateMessage(m Message) error {
-	if m.Type != TypePing && m.Type != TypePong {
+	if m.Type != TypePing && m.Type != TypePong && m.Type != TypePayload {
 		return fmt.Errorf("disco: invalid message type %q", m.Type)
 	}
 	if m.NodeID == "" || len(m.NodeID) > maxFieldLen {
@@ -86,6 +96,17 @@ func ValidateMessage(m Message) error {
 	}
 	if len(m.InReplyTo) > maxFieldLen {
 		return errors.New("disco: inReplyTo must be at most 64 characters")
+	}
+	if m.Type == TypePayload {
+		if m.PayloadKind == "" || len(m.PayloadKind) > 32 {
+			return errors.New("disco: payloadKind is required for payload messages")
+		}
+		if m.PayloadTotal < 1 || m.PayloadTotal > 64 || m.PayloadSeq < 0 || m.PayloadSeq >= m.PayloadTotal {
+			return errors.New("disco: invalid payload chunk sequence")
+		}
+		if len(m.PayloadData) == 0 || len(m.PayloadData) > 1100 {
+			return errors.New("disco: invalid payload chunk size")
+		}
 	}
 	return nil
 }

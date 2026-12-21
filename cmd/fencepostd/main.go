@@ -85,6 +85,7 @@ func main() {
 	portMapping := fs.Bool("port-mapping", portMapDefault, "attempt automatic NAT-PMP/UPnP UDP port mapping (env FENCEPOST_PORT_MAPPING)")
 	otlpEndpoint := fs.String("otlp-endpoint", envOr("FENCEPOST_OTLP_ENDPOINT", ""), "optional OTLP/HTTP metrics collector URL (env FENCEPOST_OTLP_ENDPOINT)")
 	otlpIntervalStr := fs.String("otlp-interval", envOr("FENCEPOST_OTLP_INTERVAL", "30s"), "OTLP metrics export interval (env FENCEPOST_OTLP_INTERVAL)")
+	pqRotationStr := fs.String("pq-rotation-interval", envOr("FENCEPOST_PQ_ROTATION_INTERVAL", "10m"), "periodic PQ preshared-key rotation interval, or 'off' (env FENCEPOST_PQ_ROTATION_INTERVAL)")
 	heartbeatStr := fs.String("heartbeat-interval", envOr("FENCEPOST_HEARTBEAT_INTERVAL", ""), "override control-plane heartbeat interval, e.g. 120s (env FENCEPOST_HEARTBEAT_INTERVAL)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -123,21 +124,33 @@ func main() {
 		fmt.Fprintln(os.Stderr, "fencepostd: invalid --otlp-interval:", *otlpIntervalStr)
 		os.Exit(2)
 	}
+	pqRotation := 10 * time.Minute
+	switch strings.ToLower(strings.TrimSpace(*pqRotationStr)) {
+	case "off", "disabled", "none", "0":
+		pqRotation = -1
+	default:
+		pqRotation, err = parseDurationOrSeconds(*pqRotationStr)
+		if err != nil || pqRotation <= 0 {
+			fmt.Fprintln(os.Stderr, "fencepostd: invalid --pq-rotation-interval:", *pqRotationStr)
+			os.Exit(2)
+		}
+	}
 
 	resolvedStateDir := client.ResolveStateDir(*stateDir)
 	opts := daemon.Options{
-		StateDir:          resolvedStateDir,
-		SocketPath:        strings.TrimSpace(*ipcSocket),
-		DNSListen:         strings.TrimSpace(*dnsListen),
-		DiscoListen:       strings.TrimSpace(*discoListen),
-		STUNServers:       splitList(*stunList),
-		TUNName:           strings.TrimSpace(*tunName),
-		TUNMTU:            *mtu,
-		PortMapping:       *portMapping,
-		OTLPEndpoint:      strings.TrimSpace(*otlpEndpoint),
-		OTLPInterval:      otlpInterval,
-		HeartbeatInterval: heartbeatOverride,
-		Logger:            logger,
+		StateDir:           resolvedStateDir,
+		SocketPath:         strings.TrimSpace(*ipcSocket),
+		DNSListen:          strings.TrimSpace(*dnsListen),
+		DiscoListen:        strings.TrimSpace(*discoListen),
+		STUNServers:        splitList(*stunList),
+		TUNName:            strings.TrimSpace(*tunName),
+		TUNMTU:             *mtu,
+		PortMapping:        *portMapping,
+		OTLPEndpoint:       strings.TrimSpace(*otlpEndpoint),
+		OTLPInterval:       otlpInterval,
+		PQRotationInterval: pqRotation,
+		HeartbeatInterval:  heartbeatOverride,
+		Logger:             logger,
 	}
 	d, err := daemon.New(opts)
 	if err != nil {
@@ -156,6 +169,7 @@ func main() {
 		"mtu", opts.TUNMTU,
 		"portMapping", opts.PortMapping,
 		"otlpEndpoint", opts.OTLPEndpoint,
+		"pqRotationInterval", opts.PQRotationInterval.String(),
 		"dataPlane", daemon.DataPlaneInactive,
 	)
 
