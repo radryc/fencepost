@@ -57,6 +57,10 @@ func (s *Server) getOrBuildSnapshot(ctx context.Context, tenantID string, net *a
 	if err != nil {
 		return nil, err
 	}
+	dnsRecords, err := s.store.ListDNSRecords(ctx, tenantID, net.ID)
+	if err != nil {
+		return nil, err
+	}
 	views := make([]api.NodeView, 0, len(nodes))
 	for _, n := range nodes {
 		views = append(views, nodeView(n))
@@ -79,9 +83,10 @@ func (s *Server) getOrBuildSnapshot(ctx context.Context, tenantID string, net *a
 			Domain:           net.Domain,
 			PublicMeshDomain: net.PublicMeshDomain,
 		},
-		Nodes:     views,
-		Policy:    append(json.RawMessage(nil), net.PolicyJSON...),
-		UpdatedAt: s.now(),
+		Nodes:      views,
+		DNSRecords: dnsRecords,
+		Policy:     append(json.RawMessage(nil), net.PolicyJSON...),
+		UpdatedAt:  s.now(),
 	}
 	if err := s.store.PutSnapshot(ctx, tenantID, net.ID, snap); err != nil {
 		return nil, err

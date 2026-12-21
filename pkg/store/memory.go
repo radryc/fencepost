@@ -45,6 +45,7 @@ type Memory struct {
 	authKeys  map[string]map[string]*authKeyRecord
 	snapshots map[string]map[string]*api.Snapshot
 	nonces    map[string]time.Time
+	dns       map[string]map[string]map[string]api.DNSRecord
 }
 
 // NewMemory returns an empty in-memory store.
@@ -58,6 +59,7 @@ func NewMemory() *Memory {
 		authKeys:  make(map[string]map[string]*authKeyRecord),
 		snapshots: make(map[string]map[string]*api.Snapshot),
 		nonces:    make(map[string]time.Time),
+		dns:       make(map[string]map[string]map[string]api.DNSRecord),
 	}
 }
 
@@ -152,6 +154,7 @@ func (m *Memory) DeleteTenant(_ context.Context, id string) error {
 	delete(m.invites, id)
 	delete(m.authKeys, id)
 	delete(m.snapshots, id)
+	delete(m.dns, id)
 	return nil
 }
 
@@ -206,6 +209,73 @@ func (m *Memory) PutPolicy(_ context.Context, tenantID, networkID string, policy
 	n.PolicyVersion++
 	n.UpdatedAt = time.Now().UTC()
 	return cloneNetwork(n), nil
+}
+
+func (m *Memory) ListDNSRecords(_ context.Context, tenantID, networkID string) ([]api.DNSRecord, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.tenants[tenantID]; !ok {
+		return nil, api.ErrNotFound("tenant")
+	}
+	if _, ok := m.networks[tenantID][networkID]; !ok {
+		return nil, api.ErrNotFound("network")
+	}
+	recs := make([]api.DNSRecord, 0)
+	for _, rec := range m.dns[tenantID][networkID] {
+		recs = append(recs, rec)
+	}
+	sort.Slice(recs, func(i, j int) bool {
+		if recs[i].Name != recs[j].Name {
+			return recs[i].Name < recs[j].Name
+		}
+		return recs[i].ID < recs[j].ID
+	})
+	return recs, nil
+}
+
+func (m *Memory) PutDNSRecord(_ context.Context, tenantID, networkID string, rec api.DNSRecord) (*api.DNSRecord, error) {
+	if strings.TrimSpace(rec.ID) == "" || strings.TrimSpace(rec.Name) == "" {
+		return nil, api.ErrBadRequest("invalid_request", "dns record id and name are required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.tenants[tenantID]; !ok {
+		return nil, api.ErrNotFound("tenant")
+	}
+	net, ok := m.networks[tenantID][networkID]
+	if !ok {
+		return nil, api.ErrNotFound("network")
+	}
+	if m.dns[tenantID] == nil {
+		m.dns[tenantID] = make(map[string]map[string]api.DNSRecord)
+	}
+	if m.dns[tenantID][networkID] == nil {
+		m.dns[tenantID][networkID] = make(map[string]api.DNSRecord)
+	}
+	m.dns[tenantID][networkID][rec.ID] = rec
+	net.NetmapVersion++
+	net.UpdatedAt = time.Now().UTC()
+	out := rec
+	return &out, nil
+}
+
+func (m *Memory) DeleteDNSRecord(_ context.Context, tenantID, networkID, recordID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.tenants[tenantID]; !ok {
+		return api.ErrNotFound("tenant")
+	}
+	net, ok := m.networks[tenantID][networkID]
+	if !ok {
+		return api.ErrNotFound("network")
+	}
+	if _, ok := m.dns[tenantID][networkID][recordID]; !ok {
+		return api.ErrNotFound("dns record")
+	}
+	delete(m.dns[tenantID][networkID], recordID)
+	net.NetmapVersion++
+	net.UpdatedAt = time.Now().UTC()
+	return nil
 }
 
 func (m *Memory) RegisterNode(_ context.Context, req RegisterNodeRequest) (*RegisterNodeResult, error) {

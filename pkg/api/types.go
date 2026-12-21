@@ -404,3 +404,16 @@ type PolicyResponse struct {
 	NetmapVersion uint64          `json:"netmapVersion"`
 	KeyEpoch      uint64          `json:"keyEpoch"`
 }
+
+// CreateDNSRecordRequest adds a custom MagicDNS override. Exactly one of
+// TargetNodeID or TargetIPv4 must be supplied.
+type CreateDNSRecordRequest struct {
+	Name         string `json:"name"`
+	TargetNodeID string `json:"targetNodeId,omitempty"`
+	TargetIPv4   string `json:"targetIPv4,omitempty"`
+}
+
+// DNSRecordsResponse lists custom MagicDNS overrides for a network.
+type DNSRecordsResponse struct {
+	Records []DNSRecord `json:"records"`
+}

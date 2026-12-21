@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -28,6 +29,7 @@ var (
 	nodeIDRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	tagRe      = regexp.MustCompile(`^tag:[a-z0-9][a-z0-9._-]{0,62}$`)
 	punchIDRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	dnsLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	validOS    = map[string]bool{api.OSWindows: true, api.OSUbuntu: true, api.OSFedora: true, api.OSK8s: true, api.OSLinux: true}
 	validRoles = map[string]bool{api.RoleMember: true, api.RoleTenantAdmin: true}
 )
@@ -566,6 +568,129 @@ func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 		NetmapVersion: net.NetmapVersion,
 		KeyEpoch:      net.KeyEpoch,
 	})
+}
+
+func normalizeDNSName(raw string) (string, error) {
+	name := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if name == "" || len(name) > 253 {
+		return "", api.ErrBadRequest("invalid_dns_name", "name must be a DNS name of 1-253 characters")
+	}
+	for _, label := range strings.Split(name, ".") {
+		if !dnsLabelRe.MatchString(label) {
+			return "", api.ErrBadRequest("invalid_dns_name", "name %q contains an invalid DNS label", raw)
+		}
+	}
+	return name, nil
+}
+
+func (s *Server) handleListDNSRecords(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	records, err := s.store.ListDNSRecords(r.Context(), r.PathValue("tenantID"), r.PathValue("networkID"))
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	if records == nil {
+		records = []api.DNSRecord{}
+	}
+	writeJSON(w, http.StatusOK, api.DNSRecordsResponse{Records: records})
+}
+
+func (s *Server) handleCreateDNSRecord(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	raw, err := readBody(r, maxBodyBytes)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	var req api.CreateDNSRecordRequest
+	if err := decodeJSON(raw, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	name, err := normalizeDNSName(req.Name)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	targetNodeID := strings.TrimSpace(req.TargetNodeID)
+	targetIPv4Raw := strings.TrimSpace(req.TargetIPv4)
+	if (targetNodeID == "") == (targetIPv4Raw == "") {
+		writeError(w, api.ErrBadRequest("invalid_target", "provide exactly one of targetNodeId or targetIPv4"))
+		return
+	}
+	tenantID := r.PathValue("tenantID")
+	networkID := r.PathValue("networkID")
+	net, err := s.store.GetNetwork(r.Context(), tenantID, networkID)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	var targetIPv4 string
+	if targetNodeID != "" {
+		node, err := s.store.GetNode(r.Context(), tenantID, targetNodeID)
+		if err != nil {
+			var apiErr *api.Error
+			if errors.As(err, &apiErr) && apiErr.Code == "not_found" {
+				writeError(w, api.ErrBadRequest("invalid_target", "target node %q does not exist", targetNodeID))
+				return
+			}
+			s.writeLogged(w, err)
+			return
+		}
+		if node.NetworkID != networkID {
+			writeError(w, api.ErrBadRequest("invalid_target", "target node %q is not in network %q", targetNodeID, networkID))
+			return
+		}
+		targetIPv4 = node.IPv4
+	} else {
+		ip, err := netip.ParseAddr(targetIPv4Raw)
+		if err != nil || !ip.Is4() {
+			writeError(w, api.ErrBadRequest("invalid_target", "targetIPv4 must be a valid IPv4 address"))
+			return
+		}
+		alloc, err := ipam.New(net.CIDR, net.MagicDNSIP)
+		if err != nil {
+			s.writeLogged(w, err)
+			return
+		}
+		if !alloc.Contains(ip) {
+			writeError(w, api.ErrBadRequest("invalid_target", "targetIPv4 %s is outside network CIDR %s", ip, net.CIDR))
+			return
+		}
+		targetIPv4 = ip.String()
+	}
+	id, err := randomHex(8)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	stored, err := s.store.PutDNSRecord(r.Context(), tenantID, networkID, api.DNSRecord{
+		ID:           id,
+		Name:         name,
+		TargetNodeID: targetNodeID,
+		TargetIPv4:   targetIPv4,
+	})
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, stored)
+}
+
+func (s *Server) handleDeleteDNSRecord(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	if err := s.store.DeleteDNSRecord(r.Context(), r.PathValue("tenantID"), r.PathValue("networkID"), r.PathValue("recordID")); err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {

@@ -401,6 +401,63 @@ func TestFullMeshLifecycle(t *testing.T) {
 		t.Fatalf("invalid policy status = %d, want 400", status)
 	}
 
+	// Custom MagicDNS overrides: CRUD, validation, and netmap delivery.
+	status, raw = h.admin(http.MethodPost, "/v1/tenants/acme/networks/default/dns-records", h.token, map[string]any{
+		"name": "Guardian.FP.Internal.", "targetNodeId": idB.NodeID,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create dns record = %d %s", status, raw)
+	}
+	var dnsRec api.DNSRecord
+	if err := json.Unmarshal(raw, &dnsRec); err != nil {
+		t.Fatal(err)
+	}
+	if dnsRec.ID == "" || dnsRec.Name != "guardian.fp.internal" || dnsRec.TargetNodeID != idB.NodeID || dnsRec.TargetIPv4 != respB.IPv4 {
+		t.Fatalf("dns record = %+v", dnsRec)
+	}
+	for _, badReq := range []map[string]any{
+		{"name": "both.fp.internal", "targetNodeId": idB.NodeID, "targetIPv4": "100.120.0.9"},
+		{"name": "neither.fp.internal"},
+		{"name": "bad..name", "targetNodeId": idB.NodeID},
+		{"name": "outside.fp.internal", "targetIPv4": "10.0.0.1"},
+		{"name": "ghost.fp.internal", "targetNodeId": "does-not-exist"},
+	} {
+		if st, body := h.admin(http.MethodPost, "/v1/tenants/acme/networks/default/dns-records", h.token, badReq); st != http.StatusBadRequest {
+			t.Fatalf("invalid dns record %v status = %d %s, want 400", badReq, st, body)
+		}
+	}
+	status, raw = h.admin(http.MethodGet, "/v1/tenants/acme/networks/default/dns-records", h.token, nil)
+	if status != 200 {
+		t.Fatalf("list dns records = %d %s", status, raw)
+	}
+	var recList api.DNSRecordsResponse
+	if err := json.Unmarshal(raw, &recList); err != nil {
+		t.Fatal(err)
+	}
+	if len(recList.Records) != 1 || recList.Records[0].ID != dnsRec.ID {
+		t.Fatalf("dns record list = %+v", recList)
+	}
+	nmA3b, etagA4b, err := cA.GetMap(ctx, "acme", idA.NodeID, etagA4)
+	if err != nil || nmA3b == nil {
+		t.Fatalf("map after dns record: nm=%v err=%v", nmA3b != nil, err)
+	}
+	if etagA4b == etagA4 || len(nmA3b.DNSRecords) != 1 || nmA3b.DNSRecords[0].TargetIPv4 != respB.IPv4 {
+		t.Fatalf("dns record did not reach netmap: etag %q -> %q records=%+v", etagA4, etagA4b, nmA3b.DNSRecords)
+	}
+	if status, raw := h.admin(http.MethodDelete, "/v1/tenants/acme/networks/default/dns-records/"+dnsRec.ID, h.token, nil); status != http.StatusNoContent {
+		t.Fatalf("delete dns record = %d %s", status, raw)
+	}
+	if status, _ := h.admin(http.MethodDelete, "/v1/tenants/acme/networks/default/dns-records/"+dnsRec.ID, h.token, nil); status != http.StatusNotFound {
+		t.Fatalf("deleting missing dns record status = %d, want 404", status)
+	}
+	nmA3c, etagA4, err := cA.GetMap(ctx, "acme", idA.NodeID, etagA4b)
+	if err != nil || nmA3c == nil {
+		t.Fatalf("map after dns record delete: nm=%v err=%v", nmA3c != nil, err)
+	}
+	if etagA4 == etagA4b || len(nmA3c.DNSRecords) != 0 {
+		t.Fatalf("dns record delete did not refresh netmap: etag %q -> %q records=%+v", etagA4b, etagA4, nmA3c.DNSRecords)
+	}
+
 	// Revoke B: A's map drops B and keyEpoch advances; B is told revoked.
 	status, raw = h.admin(http.MethodDelete, "/v1/tenants/acme/nodes/"+idB.NodeID, h.token, nil)
 	if status != http.StatusNoContent {

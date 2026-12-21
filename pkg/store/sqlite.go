@@ -67,6 +67,13 @@ CREATE TABLE IF NOT EXISTS snapshots (
 	data TEXT NOT NULL,
 	PRIMARY KEY (tenant_id, network_id)
 );
+CREATE TABLE IF NOT EXISTS dns_records (
+	tenant_id TEXT NOT NULL,
+	network_id TEXT NOT NULL,
+	id TEXT NOT NULL,
+	data TEXT NOT NULL,
+	PRIMARY KEY (tenant_id, network_id, id)
+);
 CREATE TABLE IF NOT EXISTS nonces (
 	node_id TEXT NOT NULL,
 	nonce TEXT NOT NULL,
@@ -541,7 +548,7 @@ func (s *SQLite) DeleteTenant(ctx context.Context, id string) error {
 		if t == nil {
 			return api.ErrNotFound("tenant")
 		}
-		for _, table := range []string{"networks", "nodes", "presences", "invites", "auth_keys", "snapshots"} {
+		for _, table := range []string{"networks", "nodes", "presences", "invites", "auth_keys", "snapshots", "dns_records"} {
 			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE tenant_id = ?`, id); err != nil {
 				return err
 			}
@@ -649,6 +656,135 @@ func (s *SQLite) PutPolicy(ctx context.Context, tenantID, networkID string, poli
 		return nil, err
 	}
 	return out, nil
+}
+
+// ListDNSRecords lists custom MagicDNS overrides for a network.
+func (s *SQLite) ListDNSRecords(ctx context.Context, tenantID, networkID string) ([]api.DNSRecord, error) {
+	out := []api.DNSRecord{}
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := loadTenantTx(tx, tenantID)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			return api.ErrNotFound("tenant")
+		}
+		net, err := loadNetworkTx(tx, tenantID, networkID)
+		if err != nil {
+			return err
+		}
+		if net == nil {
+			return api.ErrNotFound("network")
+		}
+		rows, err := tx.Query(`SELECT data FROM dns_records WHERE tenant_id = ? AND network_id = ?`, tenantID, networkID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				return err
+			}
+			var rec api.DNSRecord
+			if err := unmarshalRow(raw, &rec); err != nil {
+				return err
+			}
+			out = append(out, rec)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Name != out[j].Name {
+				return out[i].Name < out[j].Name
+			}
+			return out[i].ID < out[j].ID
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// PutDNSRecord upserts a custom DNS override and bumps netmapVersion.
+func (s *SQLite) PutDNSRecord(ctx context.Context, tenantID, networkID string, rec api.DNSRecord) (*api.DNSRecord, error) {
+	if strings.TrimSpace(rec.ID) == "" || strings.TrimSpace(rec.Name) == "" {
+		return nil, api.ErrBadRequest("invalid_request", "dns record id and name are required")
+	}
+	var out *api.DNSRecord
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := loadTenantTx(tx, tenantID)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			return api.ErrNotFound("tenant")
+		}
+		net, err := loadNetworkTx(tx, tenantID, networkID)
+		if err != nil {
+			return err
+		}
+		if net == nil {
+			return api.ErrNotFound("network")
+		}
+		raw, err := marshalRow(rec)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO dns_records (tenant_id, network_id, id, data) VALUES (?, ?, ?, ?)
+			ON CONFLICT(tenant_id, network_id, id) DO UPDATE SET data = excluded.data`, tenantID, networkID, rec.ID, raw); err != nil {
+			return err
+		}
+		net.NetmapVersion++
+		net.UpdatedAt = time.Now().UTC()
+		if err := putNetworkTx(tx, net); err != nil {
+			return err
+		}
+		cp := rec
+		out = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DeleteDNSRecord removes a custom DNS override and bumps netmapVersion.
+func (s *SQLite) DeleteDNSRecord(ctx context.Context, tenantID, networkID, recordID string) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := loadTenantTx(tx, tenantID)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			return api.ErrNotFound("tenant")
+		}
+		net, err := loadNetworkTx(tx, tenantID, networkID)
+		if err != nil {
+			return err
+		}
+		if net == nil {
+			return api.ErrNotFound("network")
+		}
+		res, err := tx.Exec(`DELETE FROM dns_records WHERE tenant_id = ? AND network_id = ? AND id = ?`, tenantID, networkID, recordID)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return api.ErrNotFound("dns record")
+		}
+		net.NetmapVersion++
+		net.UpdatedAt = time.Now().UTC()
+		return putNetworkTx(tx, net)
+	})
 }
 
 // reapExpiredTx deletes up to reapBatchSize expired ephemeral nodes and bumps

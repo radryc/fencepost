@@ -277,4 +277,33 @@ func TestSQLiteSnapshotAndPolicyVersions(t *testing.T) {
 	if updated.Domain != "corp.internal" || updated.ID != "default" || updated.TenantID != "acme" {
 		t.Fatalf("updated network = %+v", updated)
 	}
+	versionBefore := updated.NetmapVersion
+	rec, err := st.PutDNSRecord(ctx, "acme", "default", api.DNSRecord{
+		ID: "rec1", Name: "alias.fp.internal", TargetNodeID: "n1", TargetIPv4: "100.120.0.5",
+	})
+	if err != nil {
+		t.Fatalf("PutDNSRecord: %v", err)
+	}
+	if rec.ID != "rec1" || rec.Name != "alias.fp.internal" {
+		t.Fatalf("stored dns record = %+v", rec)
+	}
+	recs, err := st.ListDNSRecords(ctx, "acme", "default")
+	if err != nil || len(recs) != 1 || recs[0].ID != "rec1" {
+		t.Fatalf("ListDNSRecords = %+v, err=%v", recs, err)
+	}
+	netAfter, err := st.GetNetwork(ctx, "acme", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if netAfter.NetmapVersion != versionBefore+1 {
+		t.Fatalf("netmapVersion after DNS record = %d, want %d", netAfter.NetmapVersion, versionBefore+1)
+	}
+	if err := st.DeleteDNSRecord(ctx, "acme", "default", "rec1"); err != nil {
+		t.Fatalf("DeleteDNSRecord: %v", err)
+	}
+	if err := st.DeleteDNSRecord(ctx, "acme", "default", "rec1"); err == nil {
+		t.Fatal("expected deleting missing DNS record to fail")
+	} else if e, ok := err.(*api.Error); !ok || e.Code != "not_found" {
+		t.Fatalf("unexpected missing DNS record error: %v", err)
+	}
 }
