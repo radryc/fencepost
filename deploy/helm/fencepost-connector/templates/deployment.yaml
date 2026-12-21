@@ -46,6 +46,11 @@ spec:
             - name: health
               containerPort: 41822
               protocol: TCP
+            {{- if .Values.relay.enabled }}
+            - name: relay
+              containerPort: {{ .Values.relay.servicePort }}
+              protocol: TCP
+            {{- end }}
           env:
             - name: FENCEPOST_CONTROL_URL
               value: {{ .Values.controlUrl | quote }}
@@ -76,6 +81,7 @@ spec:
             - --lb-poll-interval={{ .Values.lbEdge.pollInterval }}
             - --ingress={{ .Values.ingressHost }}
             - --health-listen={{ .Values.health.listen }}
+            - --relay-listen={{ if .Values.relay.enabled }}{{ .Values.relay.listen }}{{ else }}off{{ end }}
             {{- if eq .Values.state.persistence "secret" }}
             - --state-secret={{ .Values.state.secretName }}
             - --state-secret-key={{ .Values.state.secretKey }}

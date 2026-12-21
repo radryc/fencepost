@@ -158,3 +158,45 @@ func TestApplyNetworkMissingInterface(t *testing.T) {
 		t.Fatal("expected error applying plan to missing interface")
 	}
 }
+
+func TestPlanNetworkSubnetRoutesAndExitNode(t *testing.T) {
+	plan, err := PlanNetwork(NetworkConfig{
+		InterfaceName: "fp0",
+		IPv4:          mustAddr(t, "100.120.0.5"),
+		MeshCIDR:      mustPrefix(t, "100.120.0.0/13"),
+		ExtraRoutes: []netip.Prefix{
+			mustPrefix(t, "10.50.0.7/24"), // normalized to 10.50.0.0/24
+			mustPrefix(t, "192.168.0.0/16"),
+			mustPrefix(t, "0.0.0.0/0"), // ignored; exit node uses /1 split
+		},
+		ExitNode: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.ExitNode {
+		t.Fatal("expected exit node plan")
+	}
+	seen := make(map[string]bool)
+	for _, r := range plan.Routes {
+		seen[r.String()] = true
+	}
+	for _, want := range []string{"100.120.0.0/13", "10.50.0.0/24", "192.168.0.0/16", "0.0.0.0/1", "128.0.0.0/1"} {
+		if !seen[want] {
+			t.Fatalf("route %s missing from %v", want, plan.Routes)
+		}
+	}
+	if seen["0.0.0.0/0"] {
+		t.Fatalf("unexpected default route in %v", plan.Routes)
+	}
+	plan2, _ := PlanNetwork(NetworkConfig{
+		InterfaceName: "fp0",
+		IPv4:          mustAddr(t, "100.120.0.5"),
+		MeshCIDR:      mustPrefix(t, "100.120.0.0/13"),
+		ExtraRoutes:   []netip.Prefix{mustPrefix(t, "10.50.0.0/24"), mustPrefix(t, "192.168.0.0/16")},
+		ExitNode:      true,
+	})
+	if plan.Key() != plan2.Key() {
+		t.Fatal("route plan key should be stable for equivalent routes")
+	}
+}

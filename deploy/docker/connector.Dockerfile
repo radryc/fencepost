@@ -9,5 +9,5 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/fencepost-connector /usr/local/bin/fencepost-connector
 USER 65532:65532
-EXPOSE 41820/udp 41822/tcp
+EXPOSE 41820/udp 41822/tcp 41823/tcp
 ENTRYPOINT ["/usr/local/bin/fencepost-connector"]

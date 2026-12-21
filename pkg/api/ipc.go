@@ -15,6 +15,10 @@ const (
 	// IPCCommandStrataUse updates the active Strata cluster whose connector
 	// receives *.strata.local MagicDNS answers.
 	IPCCommandStrataUse = "strata_use"
+
+	// IPCCommandExitNodeUse selects or clears the exit node ("none") for
+	// default-route traffic.
+	IPCCommandExitNodeUse = "exit_node_use"
 )
 
 // Daemon event types published over local IPC for optional UI helpers such as
@@ -70,19 +74,21 @@ type IPCResponse struct {
 
 // DaemonPeer is the CLI-facing summary of a netmap peer.
 type DaemonPeer struct {
-	ID           string     `json:"id"`
-	Hostname     string     `json:"hostname"`
-	IPv4         string     `json:"ipv4,omitempty"`
-	IPv6         string     `json:"ipv6,omitempty"`
-	OS           string     `json:"os,omitempty"`
-	Tags         []string   `json:"tags,omitempty"`
-	Endpoints    []string   `json:"endpoints,omitempty"`
-	Path         string     `json:"path,omitempty"`
-	PathEndpoint string     `json:"pathEndpoint,omitempty"`
-	RTTMs        int        `json:"rttMs,omitempty"`
-	LastProbe    *time.Time `json:"lastProbe,omitempty"`
-	PQEpoch      uint64     `json:"pqEpoch,omitempty"`
-	ClusterName  string     `json:"clusterName,omitempty"`
+	ID              string     `json:"id"`
+	Hostname        string     `json:"hostname"`
+	IPv4            string     `json:"ipv4,omitempty"`
+	IPv6            string     `json:"ipv6,omitempty"`
+	OS              string     `json:"os,omitempty"`
+	Tags            []string   `json:"tags,omitempty"`
+	Endpoints       []string   `json:"endpoints,omitempty"`
+	Path            string     `json:"path,omitempty"`
+	PathEndpoint    string     `json:"pathEndpoint,omitempty"`
+	RTTMs           int        `json:"rttMs,omitempty"`
+	LastProbe       *time.Time `json:"lastProbe,omitempty"`
+	PQEpoch         uint64     `json:"pqEpoch,omitempty"`
+	ClusterName     string     `json:"clusterName,omitempty"`
+	AdvertiseRoutes []string   `json:"advertiseRoutes,omitempty"`
+	ExitNode        bool       `json:"exitNode,omitempty"`
 }
 
 // StrataCluster is a Strata cluster connector discovered from the netmap.
@@ -144,4 +150,7 @@ type DaemonStatus struct {
 	DataPlane                string          `json:"dataPlane"`
 	ActiveCluster            string          `json:"activeCluster,omitempty"`
 	StrataClusters           []StrataCluster `json:"strataClusters,omitempty"`
+	ExitNode                 string          `json:"exitNode,omitempty"`
+	AdvertiseRoutes          []string        `json:"advertiseRoutes,omitempty"`
+	ExitNodeAdvertised       bool            `json:"exitNodeAdvertised,omitempty"`
 }

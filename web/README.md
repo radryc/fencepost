@@ -18,15 +18,26 @@ Runtime `/config.json` fields:
 ```json
 {
   "apiUrl": "https://api.vpn.example.com",
-  "authMode": "invite",
+  "authMode": "firebase",
+  "firebase": {
+    "apiKey": "your-firebase-web-api-key",
+    "authDomain": "your-project.firebaseapp.com",
+    "projectId": "your-project",
+    "appId": "1:...:web:...",
+    "messagingSenderId": "...",
+    "provider": "google"
+  },
   "domain": "fp.internal",
   "stunServers": ["stun.cloudflare.com:3478"]
 }
 ```
 
-The current console uses the platform-admin bearer token for management API
-calls (tenants/quotas, nodes, members, invites, auth keys, ACL policy, and
-MagicDNS records). Opening a device-login link (`/login?code=XXXX-XXXX`)
-shows an approval panel that binds the pending device to a tenant/network.
-Browser OIDC login is a planned Phase 2 follow-up; when it lands,
-`/config.json` will select the auth mode without rebuilding the SPA.
+The console supports both the platform-admin / OIDC bearer token field and
+runtime-configured **Sign in with Firebase** browser popup login (Google or
+GitHub provider; the Firebase JS compat SDK is loaded dynamically only when
+configured, so no project IDs or keys are compiled into the SPA). The resulting
+ID token authenticates management API calls (tenants/quotas, nodes, members,
+invites, auth keys, ACL policy, and MagicDNS records), after which the control
+plane verifies the token and enforces platform-admin/tenant roles. Opening a
+device-login link (`/login?code=XXXX-XXXX`) shows an approval panel that binds
+the pending device to a tenant/network.

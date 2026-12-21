@@ -18,6 +18,7 @@ import (
 
 	"github.com/radryc/fencepost/pkg/api"
 	fpfilter "github.com/radryc/fencepost/pkg/filter"
+	"github.com/radryc/fencepost/pkg/kernelwg"
 	"github.com/radryc/fencepost/pkg/policy"
 	tunpkg "github.com/radryc/fencepost/pkg/tun"
 )
@@ -31,6 +32,13 @@ type EngineConfig struct {
 	MTU           int          // default 1280
 	Tun           wgtun.Device // optional injected TUN (tests/embedding); created when nil
 	Logger        *slog.Logger
+
+	// Optional Linux kernel WireGuard fast path. When enabled, MagicSock and
+	// Tun are not used for payload transport; kernelwg configures a kernel
+	// wireguard netdev via ip/wg instead.
+	KernelWireGuard  bool
+	KernelListenPort int
+	KernelRunner     kernelwg.Runner
 }
 
 // Engine owns a wireguard-go device bound to MagicSock's UDP socket and a
@@ -56,6 +64,9 @@ type Engine struct {
 	dnsPlanKey   string
 	dnsHandle    *tunpkg.DNSHandle
 	dnsConfigErr string
+	exitNode     string
+	lastNetmap   *api.Netmap
+	kernel       *kernelwg.Manager
 }
 
 // NewEngine validates cfg and constructs an Engine. Call Start to create the
@@ -67,7 +78,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	if cfg.NodeKey == nil {
 		return nil, errors.New("wgengine: NodeKey is required")
 	}
-	if cfg.Magic == nil {
+	if cfg.Magic == nil && !cfg.KernelWireGuard {
 		return nil, errors.New("wgengine: MagicSock is required")
 	}
 	if cfg.InterfaceName == "" {
@@ -100,6 +111,25 @@ func (e *Engine) Start(ctx context.Context) error {
 		return errors.New("wgengine: engine is closed")
 	}
 	e.mu.Unlock()
+
+	if e.cfg.KernelWireGuard {
+		mgr, err := kernelwg.NewManager(e.cfg.InterfaceName, e.cfg.NodeKey, e.cfg.KernelListenPort, e.cfg.MTU, e.cfg.KernelRunner)
+		if err != nil {
+			return err
+		}
+		if err := mgr.Start(ctx); err != nil {
+			return err
+		}
+		e.mu.Lock()
+		e.kernel = mgr
+		e.iface = e.cfg.InterfaceName
+		e.managedTun = true
+		e.peers = make(map[string]string)
+		e.peerPSKs = make(map[string][32]byte)
+		e.started = true
+		e.mu.Unlock()
+		return nil
+	}
 
 	tunDev := e.cfg.Tun
 	managedTun := tunDev == nil
@@ -166,6 +196,8 @@ func (e *Engine) Close() error {
 	}
 	e.closed = true
 	dev := e.dev
+	kernel := e.kernel
+	e.kernel = nil
 	e.dev = nil
 	e.filter = nil
 	e.started = false
@@ -174,6 +206,8 @@ func (e *Engine) Close() error {
 	e.planKey = ""
 	e.routePlan = tunpkg.RoutePlan{}
 	e.osConfigErr = ""
+	e.exitNode = ""
+	e.lastNetmap = nil
 	dnsHandle := e.dnsHandle
 	e.dnsHandle = nil
 	e.dnsPlan = tunpkg.DNSPlan{}
@@ -186,6 +220,9 @@ func (e *Engine) Close() error {
 	if dev != nil {
 		dev.Close()
 	}
+	if kernel != nil {
+		_ = kernel.Close()
+	}
 	return nil
 }
 
@@ -195,19 +232,27 @@ func (e *Engine) Close() error {
 func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	e.mu.Lock()
 	dev := e.dev
+	kernel := e.kernel
 	started := e.started
 	existingPSKs := make(map[string][32]byte, len(e.peerPSKs))
 	for k, v := range e.peerPSKs {
 		existingPSKs[k] = v
 	}
+	exitNode := e.exitNode
 	e.mu.Unlock()
-	if !started || dev == nil {
+	if !started || (dev == nil && kernel == nil) {
 		return errors.New("wgengine: engine is not started")
 	}
 	if nm == nil {
 		nm = &api.Netmap{}
 	}
-	paths := e.cfg.Magic.Paths()
+	paths := map[string]PathState{}
+	relayEnabled := false
+	if e.cfg.Magic != nil {
+		paths = e.cfg.Magic.Paths()
+		relayEnabled = e.cfg.Magic.RelayEnabled()
+	}
+	var kernelPeers []kernelwg.PeerConfig
 	var b strings.Builder
 	b.WriteString("replace_peers=true\n")
 	newPeers := make(map[string]string, len(nm.Peers))
@@ -231,23 +276,56 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 			b.WriteString("preshared_key=" + hex.EncodeToString(psk[:]) + "\n")
 			newPSKs[p.ID] = psk
 		}
-		if endpoint := choosePeerEndpoint(p, paths[p.ID]); endpoint != "" {
+		endpoint := choosePeerEndpoint(p, paths[p.ID], relayEnabled)
+		if endpoint != "" {
 			b.WriteString("endpoint=" + endpoint + "\n")
 		}
+		allowed := make([]string, 0, 4+len(p.AdvertiseRoutes))
 		b.WriteString("allowed_ip=" + ip.String() + "/32\n")
+		allowed = append(allowed, ip.String()+"/32")
 		if p.IPv6 != "" {
 			if ip6, err := netip.ParseAddr(p.IPv6); err == nil && ip6.Is6() {
 				b.WriteString("allowed_ip=" + ip6.String() + "/128\n")
+				allowed = append(allowed, ip6.String()+"/128")
 			}
+		}
+		for _, rawRoute := range p.AdvertiseRoutes {
+			pfx, err := netip.ParsePrefix(strings.TrimSpace(rawRoute))
+			if err != nil || pfx.Bits() == 0 {
+				continue
+			}
+			b.WriteString("allowed_ip=" + pfx.Masked().String() + "\n")
+			allowed = append(allowed, pfx.Masked().String())
+		}
+		if p.ExitNode && p.ID == exitNode {
+			b.WriteString("allowed_ip=0.0.0.0/0\n")
+			b.WriteString("allowed_ip=::/0\n")
+			allowed = append(allowed, "0.0.0.0/0", "::/0")
+		}
+		if kernel != nil {
+			pubKeyB64, err := kernelwg.HexToBase64(pubHex)
+			if err != nil {
+				continue
+			}
+			psk, hasPSK := existingPSKs[p.ID]
+			kernelPeers = append(kernelPeers, kernelwg.PeerConfig{
+				NodeID: p.ID, PublicKey: pubKeyB64, Endpoint: endpoint,
+				AllowedIPs: allowed, PSK: psk, HasPSK: hasPSK,
+			})
 		}
 	}
 	b.WriteString("\n")
-	if err := dev.IpcSet(b.String()); err != nil {
+	if kernel != nil {
+		if err := kernel.SyncPeers(context.Background(), kernelPeers); err != nil {
+			return fmt.Errorf("wgengine: configure kernel WireGuard peers: %w", err)
+		}
+	} else if err := dev.IpcSet(b.String()); err != nil {
 		return fmt.Errorf("wgengine: configure peers: %w", err)
 	}
 	e.mu.Lock()
 	e.peers = newPeers
 	e.peerPSKs = newPSKs
+	e.lastNetmap = nm
 	e.mu.Unlock()
 	filterErr := e.updateFilter(nm)
 	e.reconcileOS(nm)
@@ -310,9 +388,22 @@ func (e *Engine) reconcileOS(nm *api.Netmap) {
 		magicIP = a.Unmap()
 	}
 	peerIPs := make([]netip.Addr, 0, len(nm.Peers))
+	extraRoutes := make([]netip.Prefix, 0)
+	exitActive := false
+	e.mu.Lock()
+	selectedExit := e.exitNode
+	e.mu.Unlock()
 	for _, p := range nm.Peers {
 		if a, err := netip.ParseAddr(p.IPv4); err == nil && a.Is4() {
 			peerIPs = append(peerIPs, a)
+		}
+		for _, rawRoute := range p.AdvertiseRoutes {
+			if pfx, err := netip.ParsePrefix(strings.TrimSpace(rawRoute)); err == nil && pfx.Bits() > 0 {
+				extraRoutes = append(extraRoutes, pfx.Masked())
+			}
+		}
+		if p.ExitNode && p.ID == selectedExit {
+			exitActive = true
 		}
 	}
 	uplinks, err := tunpkg.UplinkPrefixes()
@@ -327,6 +418,8 @@ func (e *Engine) reconcileOS(nm *api.Netmap) {
 		MagicDNSIP:     magicIP,
 		MeshCIDR:       cidr,
 		PeerIPs:        peerIPs,
+		ExtraRoutes:    extraRoutes,
+		ExitNode:       exitActive,
 		UplinkPrefixes: uplinks,
 		MTU:            mtu,
 	})
@@ -474,6 +567,21 @@ func (e *Engine) DNSConfigError() string {
 	return e.dnsConfigErr
 }
 
+// SetExitNode selects the peer NodeID whose advertised exit-node default
+// routes should carry Internet-bound traffic, or "" to clear.
+func (e *Engine) SetExitNode(nodeID string) error {
+	e.mu.Lock()
+	changed := e.exitNode != nodeID
+	e.exitNode = nodeID
+	started := e.started
+	nm := e.lastNetmap
+	e.mu.Unlock()
+	if !changed || !started || nm == nil {
+		return nil
+	}
+	return e.UpdateNetmap(nm)
+}
+
 // SetPeerEndpoint updates one peer's WireGuard endpoint, for example after a
 // Disco probe or punch establishes a direct path.
 func (e *Engine) SetPeerEndpoint(nodeID, endpoint string) error {
@@ -485,10 +593,21 @@ func (e *Engine) SetPeerEndpoint(nodeID, endpoint string) error {
 	}
 	e.mu.Lock()
 	dev := e.dev
+	kernel := e.kernel
 	pubHex, ok := e.peers[nodeID]
 	started := e.started
 	e.mu.Unlock()
-	if !started || dev == nil || !ok {
+	if !started || !ok || (dev == nil && kernel == nil) {
+		return nil
+	}
+	if kernel != nil {
+		pubKeyB64, err := kernelwg.HexToBase64(pubHex)
+		if err != nil {
+			return err
+		}
+		if err := kernel.SetEndpoint(context.Background(), pubKeyB64, endpoint); err != nil {
+			return fmt.Errorf("wgengine: update kernel endpoint for %s: %w", nodeID, err)
+		}
 		return nil
 	}
 	cfg := "public_key=" + pubHex + "\nendpoint=" + endpoint + "\n\n"
@@ -504,10 +623,26 @@ func (e *Engine) SetPeerEndpoint(nodeID, endpoint string) error {
 func (e *Engine) SetPeerPSK(nodeID string, psk [32]byte) error {
 	e.mu.Lock()
 	dev := e.dev
+	kernel := e.kernel
 	pubHex, ok := e.peers[nodeID]
 	started := e.started
 	e.mu.Unlock()
-	if !started || dev == nil || !ok {
+	if !started || !ok || (dev == nil && kernel == nil) {
+		return nil
+	}
+	if kernel != nil {
+		pubKeyB64, err := kernelwg.HexToBase64(pubHex)
+		if err != nil {
+			return err
+		}
+		if err := kernel.SetPSK(context.Background(), pubKeyB64, psk); err != nil {
+			return fmt.Errorf("wgengine: update kernel preshared key for %s: %w", nodeID, err)
+		}
+		e.mu.Lock()
+		if cur, exists := e.peers[nodeID]; exists && cur == pubHex {
+			e.peerPSKs[nodeID] = psk
+		}
+		e.mu.Unlock()
 		return nil
 	}
 	cfg := "public_key=" + pubHex + "\npreshared_key=" + hex.EncodeToString(psk[:]) + "\n\n"
@@ -530,6 +665,14 @@ func (e *Engine) PeerPSK(nodeID string) ([32]byte, bool) {
 	return psk, ok
 }
 
+// KernelMode reports whether this engine is using the Linux kernel WireGuard
+// fast path.
+func (e *Engine) KernelMode() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.kernel != nil
+}
+
 // PeerCount returns the number of configured WireGuard peers.
 func (e *Engine) PeerCount() int {
 	e.mu.Lock()
@@ -537,8 +680,21 @@ func (e *Engine) PeerCount() int {
 	return len(e.peers)
 }
 
-func choosePeerEndpoint(p api.NodeView, path PathState) string {
-	if path.Endpoint != "" {
+func choosePeerEndpoint(p api.NodeView, path PathState, relayEnabled bool) string {
+	direct := path.Type == PathLan || path.Type == PathWan
+	if direct && path.Endpoint != "" {
+		if cands := parseCandidateEndpoints([]string{path.Endpoint}); len(cands) > 0 {
+			return cands[0].String()
+		}
+	}
+	// With a relay fallback configured, use it for immediate first-packet
+	// delivery until a direct path probe has measured LAN/WAN connectivity.
+	// MagicSock continues direct P2P probes in the background and the daemon
+	// switches the WireGuard endpoint back once a direct path succeeds.
+	if relayEnabled && !direct {
+		return "relay:" + p.ID
+	}
+	if path.Endpoint != "" && path.Type != PathRelay {
 		if cands := parseCandidateEndpoints([]string{path.Endpoint}); len(cands) > 0 {
 			return cands[0].String()
 		}

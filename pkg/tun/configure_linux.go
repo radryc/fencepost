@@ -119,8 +119,9 @@ func ApplyNetwork(plan RoutePlan) error {
 		}
 	}
 
-	// Remove stale routes that this plan previously managed on the interface
-	// (routes within the mesh CIDR that are no longer desired).
+	// Remove stale IPv4 routes on this Fencepost-managed interface that are no
+	// longer desired (for example removed subnet routes or the exit-node /1
+	// routes after switching exit nodes off).
 	if plan.MeshCIDR.IsValid() && plan.MeshCIDR.Addr().Is4() {
 		existing, err := netlink.RouteList(link, netlink.FAMILY_V4)
 		if err == nil {
@@ -142,9 +143,6 @@ func ApplyNetwork(plan RoutePlan) error {
 					continue
 				}
 				pfx := netip.PrefixFrom(addr.Unmap(), ones).Masked()
-				if !plan.MeshCIDR.Contains(pfx.Addr()) {
-					continue
-				}
 				if desired[pfx.String()] {
 					continue
 				}

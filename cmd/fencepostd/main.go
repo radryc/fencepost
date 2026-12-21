@@ -41,6 +41,24 @@ func parseDurationOrSeconds(v string) (time.Duration, error) {
 	return time.ParseDuration(v)
 }
 
+func envIntOr(key string, def int) int {
+	if v := envOr(key, ""); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envBoolOr(key string, def bool) bool {
+	if v := envOr(key, ""); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
+	}
+	return def
+}
+
 func splitList(v string) []string {
 	parts := strings.Split(v, ",")
 	out := make([]string, 0, len(parts))
@@ -86,6 +104,13 @@ func main() {
 	otlpEndpoint := fs.String("otlp-endpoint", envOr("FENCEPOST_OTLP_ENDPOINT", ""), "optional OTLP/HTTP metrics collector URL (env FENCEPOST_OTLP_ENDPOINT)")
 	otlpIntervalStr := fs.String("otlp-interval", envOr("FENCEPOST_OTLP_INTERVAL", "30s"), "OTLP metrics export interval (env FENCEPOST_OTLP_INTERVAL)")
 	pqRotationStr := fs.String("pq-rotation-interval", envOr("FENCEPOST_PQ_ROTATION_INTERVAL", "10m"), "periodic PQ preshared-key rotation interval, or 'off' (env FENCEPOST_PQ_ROTATION_INTERVAL)")
+	relayURL := fs.String("relay-url", envOr("FENCEPOST_RELAY_URL", ""), "optional ws(s):// authenticated relay fallback endpoint (env FENCEPOST_RELAY_URL)")
+	relayPeer := fs.String("relay-peer", envOr("FENCEPOST_RELAY_PEER", ""), "optional relay peer node ID/name/IP resolved from the netmap (env FENCEPOST_RELAY_PEER)")
+	relayPort := fs.Int("relay-port", envIntOr("FENCEPOST_RELAY_PORT", 41823), "TCP/WebSocket port for --relay-peer relay listeners (env FENCEPOST_RELAY_PORT)")
+	relayListen := fs.String("relay-listen", envOr("FENCEPOST_RELAY_LISTEN", ""), "optional TCP listen address for serving /v1/relay/ws from this node (env FENCEPOST_RELAY_LISTEN)")
+	allowRelayPeer := fs.Bool("allow-relay-peer", envBoolOr("FENCEPOST_ALLOW_RELAY_PEER", false), "serve the authenticated relay endpoint on :41823 (or --relay-listen) for other authorized peers (env FENCEPOST_ALLOW_RELAY_PEER)")
+	kernelWG := fs.Bool("kernel-wireguard", envBoolOr("FENCEPOST_KERNEL_WIREGUARD", false), "use the Linux kernel WireGuard fast path via ip/wg instead of userspace wireguard-go (experimental; disables MagicSock UDP discovery/punching) (env FENCEPOST_KERNEL_WIREGUARD)")
+	kernelPort := fs.Int("kernel-listen-port", envIntOr("FENCEPOST_KERNEL_LISTEN_PORT", 41820), "kernel WireGuard UDP listen port for --kernel-wireguard (env FENCEPOST_KERNEL_LISTEN_PORT)")
 	heartbeatStr := fs.String("heartbeat-interval", envOr("FENCEPOST_HEARTBEAT_INTERVAL", ""), "override control-plane heartbeat interval, e.g. 120s (env FENCEPOST_HEARTBEAT_INTERVAL)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -105,6 +130,18 @@ func main() {
 	if *mtu <= 0 {
 		fmt.Fprintln(os.Stderr, "fencepostd: --mtu must be positive")
 		os.Exit(2)
+	}
+	if *relayPort < 1 || *relayPort > 65535 {
+		fmt.Fprintln(os.Stderr, "fencepostd: --relay-port must be between 1 and 65535")
+		os.Exit(2)
+	}
+	if *kernelPort < 1 || *kernelPort > 65535 {
+		fmt.Fprintln(os.Stderr, "fencepostd: --kernel-listen-port must be between 1 and 65535")
+		os.Exit(2)
+	}
+	resolvedRelayListen := strings.TrimSpace(*relayListen)
+	if resolvedRelayListen == "" && *allowRelayPeer {
+		resolvedRelayListen = ":41823"
 	}
 	var heartbeatOverride time.Duration
 	if *heartbeatStr != "" {
@@ -149,6 +186,12 @@ func main() {
 		OTLPEndpoint:       strings.TrimSpace(*otlpEndpoint),
 		OTLPInterval:       otlpInterval,
 		PQRotationInterval: pqRotation,
+		RelayURL:           strings.TrimSpace(*relayURL),
+		RelayPeer:          strings.TrimSpace(*relayPeer),
+		RelayPort:          *relayPort,
+		RelayListen:        resolvedRelayListen,
+		KernelWireGuard:    *kernelWG,
+		KernelListenPort:   *kernelPort,
 		HeartbeatInterval:  heartbeatOverride,
 		Logger:             logger,
 	}
@@ -170,6 +213,9 @@ func main() {
 		"portMapping", opts.PortMapping,
 		"otlpEndpoint", opts.OTLPEndpoint,
 		"pqRotationInterval", opts.PQRotationInterval.String(),
+		"relayURL", opts.RelayURL,
+		"relayPeer", opts.RelayPeer,
+		"relayListen", opts.RelayListen,
 		"dataPlane", daemon.DataPlaneInactive,
 	)
 

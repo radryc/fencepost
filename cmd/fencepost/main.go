@@ -27,6 +27,7 @@ Usage:
   fencepost strata use <name>        Point *.strata.local MagicDNS at the chosen cluster
   fencepost lb list                  Show live lb-edge allocated ports and VPN endpoints
   fencepost lb forward [--port N]    Mirror lb-edge allocated ports on local 127.0.0.1
+  fencepost exit-node [<node|none>]  Select/clear an opt-in exit node for default-route traffic
   fencepost transparency log         Verify and display the signed node-key transparency log
   fencepost version                  Show version and platform
 
@@ -108,6 +109,8 @@ func run(args []string) error {
 		return cmdStrata(args[1:])
 	case "lb":
 		return cmdLB(args[1:])
+	case "exit-node", "exitnode":
+		return cmdExitNode(args[1:])
 	case "transparency":
 		return cmdTransparency(args[1:])
 	default:

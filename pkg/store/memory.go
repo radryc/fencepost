@@ -597,7 +597,11 @@ func applyNodeRefresh(dst, src *api.Node) {
 	if len(src.Endpoints) > 0 {
 		dst.Endpoints = cloneStrings(src.Endpoints)
 	}
+	if len(src.AdvertiseRoutes) > 0 {
+		dst.AdvertiseRoutes = cloneStrings(src.AdvertiseRoutes)
+	}
 	dst.RelayPeer = src.RelayPeer
+	dst.ExitNode = src.ExitNode
 }
 
 func applyLease(node *api.Node, ephemeral bool, now time.Time) {

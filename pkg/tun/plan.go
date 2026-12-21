@@ -18,6 +18,8 @@ type NetworkConfig struct {
 	MagicDNSIP     netip.Addr
 	MeshCIDR       netip.Prefix
 	PeerIPs        []netip.Addr
+	ExtraRoutes    []netip.Prefix // subnet routes advertised by peers
+	ExitNode       bool           // route default traffic through the tunnel (exit node)
 	UplinkPrefixes []netip.Prefix
 	MTU            int
 }
@@ -32,6 +34,7 @@ type RoutePlan struct {
 	Routes          []netip.Prefix
 	ExcludedUplinks []netip.Prefix
 	SplitPeerRoutes bool
+	ExitNode        bool
 }
 
 // Key returns a stable string identifying the plan so callers can skip
@@ -57,6 +60,9 @@ func (p RoutePlan) Key() string {
 		b.WriteString("x:")
 		b.WriteString(e.String())
 		b.WriteByte(';')
+	}
+	if p.ExitNode {
+		b.WriteString("exit:1;")
 	}
 	return b.String()
 }
@@ -124,9 +130,9 @@ func PlanNetwork(cfg NetworkConfig) (RoutePlan, error) {
 	}
 	sortPrefixes(plan.ExcludedUplinks)
 
+	routeSet := make(map[netip.Prefix]struct{})
 	if len(plan.ExcludedUplinks) > 0 {
 		plan.SplitPeerRoutes = true
-		peerSet := make(map[netip.Prefix]struct{})
 		for _, p := range cfg.PeerIPs {
 			p = p.Unmap()
 			if !p.IsValid() || !p.Is4() || p == ipv4 {
@@ -136,13 +142,26 @@ func PlanNetwork(cfg NetworkConfig) (RoutePlan, error) {
 			if !mesh.Contains(p) {
 				continue
 			}
-			peerSet[netip.PrefixFrom(p, 32)] = struct{}{}
-		}
-		for p := range peerSet {
-			plan.Routes = append(plan.Routes, p)
+			routeSet[netip.PrefixFrom(p, 32)] = struct{}{}
 		}
 	} else {
-		plan.Routes = []netip.Prefix{mesh}
+		routeSet[mesh] = struct{}{}
+	}
+	for _, pfx := range cfg.ExtraRoutes {
+		if !pfx.IsValid() || pfx.Bits() == 0 {
+			continue
+		}
+		routeSet[pfx.Masked()] = struct{}{}
+	}
+	if cfg.ExitNode {
+		plan.ExitNode = true
+		// Split default routes keep the existing default uplink route intact
+		// while steering all IPv4 Internet traffic through the exit node TUN.
+		routeSet[netip.MustParsePrefix("0.0.0.0/1")] = struct{}{}
+		routeSet[netip.MustParsePrefix("128.0.0.0/1")] = struct{}{}
+	}
+	for p := range routeSet {
+		plan.Routes = append(plan.Routes, p)
 	}
 	sortPrefixes(plan.Routes)
 	return plan, nil

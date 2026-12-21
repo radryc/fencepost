@@ -16,3 +16,9 @@ spec:
       {{- if and .Values.service.nodePort (or (eq .Values.service.type "NodePort") (eq .Values.service.type "LoadBalancer")) }}
       nodePort: {{ .Values.service.nodePort }}
       {{- end }}
+    {{- if .Values.relay.enabled }}
+    - name: relay-tcp
+      port: {{ .Values.relay.servicePort }}
+      targetPort: relay
+      protocol: TCP
+    {{- end }}

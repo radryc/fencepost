@@ -3,6 +3,7 @@ package client
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -59,6 +60,14 @@ func TestConfigAndCacheRoundTrip(t *testing.T) {
 		IPv4:                     "100.120.0.1",
 		Enrolled:                 true,
 		HeartbeatIntervalSeconds: 120,
+		ActiveCluster:            "prod-eu",
+		TransparencyKey:          "cHVibGlj",
+		RelayURL:                 "wss://relay.example.test/v1/relay/ws",
+		RelayPeer:                "connector-1",
+		AllowRelayPeer:           true,
+		AdvertiseRoutes:          []string{"10.50.0.0/24"},
+		ExitNodeAdvertised:       true,
+		ExitNode:                 "exit-1",
 	}
 	if err := SaveConfig(paths.ConfigPath, cfg); err != nil {
 		t.Fatalf("SaveConfig: %v", err)
@@ -67,7 +76,7 @@ func TestConfigAndCacheRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if *got != *cfg {
+	if !reflect.DeepEqual(got, cfg) {
 		t.Fatalf("config round trip mismatch:\n got %+v\nwant %+v", got, cfg)
 	}
 	info, err := os.Stat(paths.ConfigPath)

@@ -528,3 +528,47 @@ func (p portSet) matches(proto uint8, dstPort uint16) bool {
 	}
 	return false
 }
+
+// AllowsAnyOutboundTo reports whether the compiled policy has an accept rule
+// matching traffic from this node (the policy's self) to dstIP on any
+// protocol/destination selector (ports ignored). It is used by the relay
+// fallback to reject forwarding between peers that the ACL policy does not
+// permit to communicate at all; the receiver-side packet filter still enforces
+// the exact protocol/port rules on decrypted traffic.
+func (c *Compiled) AllowsAnyOutboundTo(dstIP netip.Addr) bool {
+	if c == nil || c.AllowAll {
+		return true
+	}
+	dstIP = dstIP.Unmap()
+	dst := c.peers[dstIP]
+	if dst == nil {
+		return false
+	}
+	for _, rule := range c.rules {
+		if !rule.matchesSrc(c.self, c.self, c.groups) {
+			continue
+		}
+		matched := false
+		for _, d := range rule.dst {
+			switch d.sel.kind {
+			case "any":
+				matched = true
+			case "prefix":
+				if (dst.ipv4.IsValid() && d.sel.matchesIP(dst.ipv4)) || (dst.ipv6.IsValid() && d.sel.matchesIP(dst.ipv6)) {
+					matched = true
+				}
+			default:
+				if d.sel.matchesNode(dst, c.self, c.groups) {
+					matched = true
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if matched {
+			return rule.action == "accept"
+		}
+	}
+	return false
+}

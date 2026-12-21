@@ -34,6 +34,12 @@ type Config struct {
 	LastSync                 time.Time `yaml:"lastSync,omitempty"`
 	ActiveCluster            string    `yaml:"activeCluster,omitempty"`
 	TransparencyKey          string    `yaml:"transparencyKey,omitempty"`
+	RelayURL                 string    `yaml:"relayUrl,omitempty"`
+	RelayPeer                string    `yaml:"relayPeer,omitempty"`
+	AllowRelayPeer           bool      `yaml:"allowRelayPeer,omitempty"`
+	AdvertiseRoutes          []string  `yaml:"advertiseRoutes,omitempty"`
+	ExitNodeAdvertised       bool      `yaml:"exitNodeAdvertised,omitempty"`
+	ExitNode                 string    `yaml:"exitNode,omitempty"`
 	Enrolled                 bool      `yaml:"enrolled,omitempty"`
 }
 

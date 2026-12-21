@@ -1142,6 +1142,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, api.ErrBadRequest("invalid_lease_ttl", "leaseTtlSec must be between 0 and 86400"))
 		return
 	}
+	routes, err := normalizeAdvertiseRoutes(req.AdvertiseRoutes)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	endpoints, err := validateEndpoints(req.Endpoints)
 	if err != nil {
 		writeError(w, err)
@@ -1188,6 +1193,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		Tags:            tags,
 		ClusterName:     req.ClusterName,
 		RelayPeer:       req.RelayPeer,
+		AdvertiseRoutes: routes,
+		ExitNode:        req.ExitNode,
 		Ephemeral:       req.Ephemeral,
 		LeaseTTLSeconds: req.LeaseTTLSeconds,
 		Endpoints:       endpoints,
@@ -1206,7 +1213,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	action := transparency.ActionRegister
 	if !res.Created {
-		action = "update"
+		action = transparency.ActionUpdate
 	}
 	s.recordTransparency(transparencyEntry(action, res.Tenant.ID, res.Network.ID, res.Node))
 	status := http.StatusOK
@@ -1558,6 +1565,37 @@ func decodeBase64Loose(s string) ([]byte, error) {
 func validCurveKey(s string) bool {
 	b, err := decodeBase64Loose(s)
 	return err == nil && len(b) == 32
+}
+
+func normalizeAdvertiseRoutes(in []string) ([]string, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) > 64 {
+		return nil, api.ErrBadRequest("invalid_routes", "at most 64 advertised routes are allowed")
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		pfx, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return nil, api.ErrBadRequest("invalid_routes", "advertised route %q is not a valid CIDR prefix", raw)
+		}
+		pfx = pfx.Masked()
+		if pfx.Bits() == 0 {
+			return nil, api.ErrBadRequest("invalid_routes", "advertised route %q covers the default route; use exitNode instead", raw)
+		}
+		s := pfx.String()
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
 
 func validateTags(tags []string) ([]string, error) {

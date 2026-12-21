@@ -28,6 +28,7 @@ const GenesisHash = "genesis"
 // Action values recorded in the log.
 const (
 	ActionRegister = "register"
+	ActionUpdate   = "update"
 	ActionRevoke   = "revoke"
 )
 

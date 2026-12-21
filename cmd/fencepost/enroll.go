@@ -194,6 +194,11 @@ func cmdJoin(args []string) error {
 	fs := newFlagSet("join")
 	stateDir := fs.String("state-dir", "", "state directory")
 	hostname := fs.String("hostname", "", "override MagicDNS hostname")
+	allowRelayPeer := fs.Bool("allow-relay-peer", false, "advertise this node as an optional authenticated relay peer")
+	relayPeer := fs.String("relay-peer", "", "optional relay peer node ID/name/IP to use for fallback")
+	relayURL := fs.String("relay-url", "", "optional ws(s):// authenticated relay fallback endpoint")
+	advertiseRoutes := fs.String("advertise-routes", "", "comma-separated CIDR subnet routes advertised by this node")
+	advertiseExit := fs.Bool("advertise-exit-node", false, "advertise this node as an opt-in exit node for default-route traffic")
 	ipcSocket := fs.String("ipc-socket", "", "fencepostd IPC socket path")
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -231,15 +236,18 @@ func cmdJoin(args []string) error {
 	defer cancel()
 
 	req := &api.RegisterRequest{
-		TenantID:      ref.TenantID,
-		NodeID:        id.NodeID,
-		Hostname:      host,
-		MachineKey:    id.MachinePublic,
-		NodeKey:       id.NodePublic,
-		DiscoKey:      id.DiscoPublic,
-		OS:            detectOSName(),
-		ClientVersion: version.Version,
-		InviteToken:   ref.Token,
+		TenantID:        ref.TenantID,
+		NodeID:          id.NodeID,
+		Hostname:        host,
+		MachineKey:      id.MachinePublic,
+		NodeKey:         id.NodePublic,
+		DiscoKey:        id.DiscoPublic,
+		OS:              detectOSName(),
+		ClientVersion:   version.Version,
+		InviteToken:     ref.Token,
+		RelayPeer:       *allowRelayPeer,
+		AdvertiseRoutes: parseTagList(*advertiseRoutes),
+		ExitNode:        *advertiseExit,
 	}
 	cl := client.New(controlURL, id)
 	resp, err := cl.Register(ctx, req)
@@ -248,6 +256,15 @@ func cmdJoin(args []string) error {
 	}
 	applyRegisterResponse(cfg, resp)
 	cfg.ControlURL = strings.TrimRight(controlURL, "/")
+	cfg.AllowRelayPeer = *allowRelayPeer
+	cfg.AdvertiseRoutes = parseTagList(*advertiseRoutes)
+	cfg.ExitNodeAdvertised = *advertiseExit
+	if v := strings.TrimSpace(*relayPeer); v != "" {
+		cfg.RelayPeer = v
+	}
+	if v := strings.TrimSpace(*relayURL); v != "" {
+		cfg.RelayURL = v
+	}
 	// Joining is an explicit enrollment; always fetch a fresh netmap.
 	cfg.LastETag = ""
 	cfg.LastSync = time.Time{}
@@ -280,6 +297,11 @@ func cmdUp(args []string) error {
 	tagsFlag := fs.String("advertise-tags", "", "comma-separated ACL tags to request")
 	authKeyFlag := fs.String("auth-key", "", "non-interactive enrollment key")
 	authKeyFile := fs.String("auth-key-file", "", "file containing an enrollment key")
+	allowRelayPeer := fs.Bool("allow-relay-peer", false, "advertise this node as an optional authenticated relay peer")
+	relayPeerFlag := fs.String("relay-peer", "", "optional relay peer node ID/name/IP to use for fallback")
+	relayURLFlag := fs.String("relay-url", "", "optional ws(s):// authenticated relay fallback endpoint")
+	advertiseRoutesFlag := fs.String("advertise-routes", "", "comma-separated CIDR subnet routes advertised by this node")
+	advertiseExitFlag := fs.Bool("advertise-exit-node", false, "advertise this node as an opt-in exit node for default-route traffic")
 	ipcSocket := fs.String("ipc-socket", "", "fencepostd IPC socket path")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -302,7 +324,12 @@ func cmdUp(args []string) error {
 		!flagWasSet(fs, "auth-key") &&
 		!flagWasSet(fs, "auth-key-file") &&
 		strings.TrimSpace(*hostnameFlag) == "" &&
-		strings.TrimSpace(*tagsFlag) == ""
+		strings.TrimSpace(*tagsFlag) == "" &&
+		!flagWasSet(fs, "allow-relay-peer") &&
+		!flagWasSet(fs, "relay-peer") &&
+		!flagWasSet(fs, "relay-url") &&
+		!flagWasSet(fs, "advertise-routes") &&
+		!flagWasSet(fs, "advertise-exit-node")
 	if useDaemonLifecycle {
 		if resp, ok := daemonCall(sock, api.IPCRequest{Command: api.IPCCommandUp}, 20*time.Second); ok && resp != nil {
 			if !resp.OK {
@@ -414,6 +441,15 @@ func cmdUp(args []string) error {
 	if !wasEnrolled && authKey != "" {
 		req.AuthKey = authKey
 	}
+	allowRelay := *allowRelayPeer || cfg.AllowRelayPeer
+	req.RelayPeer = allowRelay
+	advertiseRoutes := cfg.AdvertiseRoutes
+	if flagWasSet(fs, "advertise-routes") {
+		advertiseRoutes = parseTagList(*advertiseRoutesFlag)
+	}
+	req.AdvertiseRoutes = advertiseRoutes
+	advertiseExit := *advertiseExitFlag || cfg.ExitNodeAdvertised
+	req.ExitNode = advertiseExit
 
 	cl := client.New(controlURL, id)
 	resp, err := cl.Register(ctx, req)
@@ -422,6 +458,15 @@ func cmdUp(args []string) error {
 	}
 	applyRegisterResponse(cfg, resp)
 	cfg.ControlURL = controlURL
+	cfg.AllowRelayPeer = allowRelay
+	cfg.AdvertiseRoutes = advertiseRoutes
+	cfg.ExitNodeAdvertised = advertiseExit
+	if flagWasSet(fs, "relay-peer") {
+		cfg.RelayPeer = strings.TrimSpace(*relayPeerFlag)
+	}
+	if flagWasSet(fs, "relay-url") {
+		cfg.RelayURL = strings.TrimSpace(*relayURLFlag)
+	}
 	if err := client.SaveConfig(paths.ConfigPath, cfg); err != nil {
 		return err
 	}

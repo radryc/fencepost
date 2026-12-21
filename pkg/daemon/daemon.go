@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/radryc/fencepost/pkg/keys"
 	"github.com/radryc/fencepost/pkg/magicdns"
 	"github.com/radryc/fencepost/pkg/pqc"
+	"github.com/radryc/fencepost/pkg/relay"
 	"github.com/radryc/fencepost/pkg/strata"
 	"github.com/radryc/fencepost/pkg/telemetry"
 	tunpkg "github.com/radryc/fencepost/pkg/tun"
@@ -59,6 +61,12 @@ type Options struct {
 	OTLPInterval         time.Duration
 	OTLPExporter         *telemetry.Exporter                                   // optional test/embedding hook
 	PQRotationInterval   time.Duration                                         // periodic preshared-key rotation; 0 uses 10m, <0 disables
+	RelayURL             string                                                // optional ws(s):// relay fallback endpoint
+	RelayPeer            string                                                // optional relay peer node ID/name/IP (resolved from netmap)
+	RelayPort            int                                                   // relay peer TCP/WebSocket port; default 41823
+	RelayListen          string                                                // optional TCP listen address for serving /v1/relay/ws from this node
+	KernelWireGuard      bool                                                  // optional Linux kernel WireGuard fast path (disables MagicSock UDP data plane)
+	KernelListenPort     int                                                   // kernel WireGuard UDP listen port; default 41820
 	NewEngine            func(wgengine.EngineConfig) (*wgengine.Engine, error) // optional test/embedding hook
 	HeartbeatInterval    time.Duration
 	MapRefreshInterval   time.Duration
@@ -84,6 +92,9 @@ type Daemon struct {
 	bgCtx                  context.Context
 	suspended              bool
 	netmap                 *api.Netmap
+	cfgRelayURL            string
+	cfgRelayPeer           string
+	cfgExitNode            string
 	fastPollUntil          time.Time
 	lastPublishedEndpoints []string
 	endpointUpdateCh       chan struct{}
@@ -141,6 +152,15 @@ func New(opts Options) (*Daemon, error) {
 	}
 	if opts.PQRotationInterval == 0 {
 		opts.PQRotationInterval = 10 * time.Minute
+	}
+	if opts.KernelListenPort <= 0 {
+		opts.KernelListenPort = api.DefaultListenPort
+	}
+	if opts.KernelWireGuard {
+		// The kernel WireGuard module owns the UDP listen port and does not use
+		// the userspace MagicSock bind; metadata/heartbeat/netmap sync still run.
+		opts.DiscoListen = ""
+		opts.PortMapping = false
 	}
 	if opts.NewEngine == nil {
 		opts.NewEngine = wgengine.NewEngine
@@ -296,6 +316,7 @@ func (d *Daemon) Status() api.DaemonStatus {
 			cp := p
 			cp.Tags = append([]string(nil), p.Tags...)
 			cp.Endpoints = append([]string(nil), p.Endpoints...)
+			cp.AdvertiseRoutes = append([]string(nil), p.AdvertiseRoutes...)
 			st.PeerList[i] = cp
 		}
 	}
@@ -309,6 +330,9 @@ func (d *Daemon) Status() api.DaemonStatus {
 	}
 	if d.status.StrataClusters != nil {
 		st.StrataClusters = append([]api.StrataCluster(nil), d.status.StrataClusters...)
+	}
+	if d.status.AdvertiseRoutes != nil {
+		st.AdvertiseRoutes = append([]string(nil), d.status.AdvertiseRoutes...)
 	}
 	st.FastPolling = d.now().Before(d.fastPollUntil)
 	d.mu.RUnlock()
@@ -393,6 +417,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	initCancel()
 	d.startDNS(runCtx, &wg)
+	d.startRelayServer(runCtx, &wg)
 	if d.opts.OTLPEndpoint != "" || d.opts.OTLPExporter != nil {
 		wg.Add(1)
 		go d.telemetryLoop(runCtx, &wg)
@@ -436,6 +461,42 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.startDNS(runCtx, &wg)
 		}
 	}
+}
+
+func (d *Daemon) startRelayServer(ctx context.Context, wg *sync.WaitGroup) {
+	addr := strings.TrimSpace(d.opts.RelayListen)
+	if addr == "" {
+		return
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		d.log.Warn("relay server disabled: could not bind TCP listener", "addr", addr, "error", err)
+		d.recordEvent(d.now().UTC(), api.DaemonEventDoctorWarning, api.EventSeverityWarning,
+			fmt.Sprintf("Relay server disabled: could not bind TCP listener %s: %v", addr, err), "doctor")
+		return
+	}
+	mux := http.NewServeMux()
+	rs := relay.NewServer(relay.NewNetmapDirectory(d.CurrentNetmap))
+	rs.Logger = d.log
+	mux.Handle(relay.Path, rs.Handler())
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	d.log.Info("relay fallback listener started", "addr", ln.Addr().String())
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-ctx.Done()
+		shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shCtx)
+		_ = srv.Close()
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
+			d.log.Warn("relay server exited", "error", err)
+		}
+	}()
 }
 
 func (d *Daemon) telemetryLoop(ctx context.Context, wg *sync.WaitGroup) {
@@ -650,7 +711,7 @@ func (d *Daemon) closeDataPlane() {
 }
 
 func (d *Daemon) ensureDataPlane(id *keys.Identity, mesh *wgengine.MagicSock) *wgengine.Engine {
-	if d.opts.TUNName == "" || mesh == nil {
+	if d.opts.TUNName == "" || (mesh == nil && !d.opts.KernelWireGuard) {
 		return nil
 	}
 	d.engineMu.Lock()
@@ -669,12 +730,14 @@ func (d *Daemon) ensureDataPlane(id *keys.Identity, mesh *wgengine.MagicSock) *w
 	}
 	now := d.now().UTC()
 	e, err := d.opts.NewEngine(wgengine.EngineConfig{
-		NodeID:        id.NodeID,
-		NodeKey:       id.NodeKey(),
-		Magic:         mesh,
-		InterfaceName: d.opts.TUNName,
-		MTU:           d.opts.TUNMTU,
-		Logger:        d.log,
+		NodeID:           id.NodeID,
+		NodeKey:          id.NodeKey(),
+		Magic:            mesh,
+		InterfaceName:    d.opts.TUNName,
+		MTU:              d.opts.TUNMTU,
+		Logger:           d.log,
+		KernelWireGuard:  d.opts.KernelWireGuard,
+		KernelListenPort: d.opts.KernelListenPort,
 	})
 	if err == nil {
 		err = e.Start(d.backgroundContext())
@@ -703,6 +766,7 @@ func (d *Daemon) ensureDataPlane(id *keys.Identity, mesh *wgengine.MagicSock) *w
 	d.status.DataPlaneLastError = ""
 	d.mu.Unlock()
 	if nm := d.getNetmap(); nm != nil {
+		_ = e.SetExitNode(d.effectiveExitNode(nm))
 		if err := e.UpdateNetmap(nm); err != nil {
 			d.log.Debug("initial WireGuard peer configuration failed", "error", err)
 		}
@@ -715,6 +779,9 @@ func (d *Daemon) updateEngineNetmap(nm *api.Netmap) {
 	eng := d.enginePtr()
 	if eng == nil {
 		return
+	}
+	if err := eng.SetExitNode(d.effectiveExitNode(nm)); err != nil {
+		d.log.Debug("WireGuard exit-node update failed", "error", err)
 	}
 	if err := eng.UpdateNetmap(nm); err != nil {
 		d.log.Debug("WireGuard netmap update failed", "error", err)
@@ -920,6 +987,128 @@ func decodeNodeKey(s string) ([32]byte, bool) {
 	return out, false
 }
 
+// CurrentNetmap returns the daemon's current cached netmap snapshot (used by
+// the authenticated relay directory and embedding callers).
+func (d *Daemon) CurrentNetmap() *api.Netmap {
+	return d.getNetmap()
+}
+
+func (d *Daemon) resolveRelayURL(nm *api.Netmap) string {
+	d.mu.RLock()
+	cfgURL, cfgPeer := d.cfgRelayURL, d.cfgRelayPeer
+	d.mu.RUnlock()
+	relayURL := strings.TrimSpace(d.opts.RelayURL)
+	if relayURL == "" {
+		relayURL = strings.TrimSpace(cfgURL)
+	}
+	if relayURL != "" {
+		return relayURL
+	}
+	peerRef := strings.TrimSpace(d.opts.RelayPeer)
+	if peerRef == "" {
+		peerRef = strings.TrimSpace(cfgPeer)
+	}
+	if peerRef == "" || nm == nil {
+		return ""
+	}
+	port := d.opts.RelayPort
+	if port <= 0 {
+		port = 41823
+	}
+	if peerRef == "self" || peerRef == nm.Self.ID || strings.EqualFold(peerRef, nm.Self.Hostname) {
+		return ""
+	}
+	var ip string
+	for _, p := range nm.Peers {
+		if p.ID == peerRef || strings.EqualFold(p.Hostname, peerRef) || p.IPv4 == peerRef {
+			ip = p.IPv4
+			break
+		}
+	}
+	if ip == "" {
+		return ""
+	}
+	hostPort := net.JoinHostPort(ip, strconv.Itoa(port))
+	return "ws://" + hostPort + relay.Path
+}
+
+func resolveExitNode(nm *api.Netmap, selected string) string {
+	selected = strings.TrimSpace(selected)
+	if nm == nil || selected == "" {
+		return ""
+	}
+	for _, p := range nm.Peers {
+		if !p.ExitNode {
+			continue
+		}
+		if p.ID == selected || strings.EqualFold(p.Hostname, selected) || p.IPv4 == selected {
+			return p.ID
+		}
+	}
+	return ""
+}
+
+func (d *Daemon) effectiveExitNode(nm *api.Netmap) string {
+	d.mu.RLock()
+	selected := d.cfgExitNode
+	d.mu.RUnlock()
+	return resolveExitNode(nm, selected)
+}
+
+// UseExitNode selects an advertising exit node ("none"/"off" clears it),
+// persists the preference, and reconfigures WireGuard/OS routes immediately.
+func (d *Daemon) UseExitNode(name string) (api.DaemonStatus, error) {
+	name = strings.TrimSpace(name)
+	nm := d.getNetmap()
+	if nm == nil {
+		return d.Status(), errors.New("no netmap cached yet; wait for a sync before selecting an exit node")
+	}
+	selected := ""
+	switch strings.ToLower(name) {
+	case "none", "off", "clear", "disabled":
+	default:
+		found := ""
+		available := make([]string, 0)
+		for _, p := range nm.Peers {
+			if !p.ExitNode {
+				continue
+			}
+			available = append(available, p.Hostname)
+			if p.ID == name || strings.EqualFold(p.Hostname, name) || p.IPv4 == name {
+				found = p.ID
+			}
+		}
+		if found == "" {
+			if len(available) == 0 {
+				return d.Status(), errors.New("no peers advertise exit-node capability in the current netmap")
+			}
+			return d.Status(), fmt.Errorf("node %q does not advertise exit-node capability (available: %s)", name, strings.Join(available, ", "))
+		}
+		selected = found
+	}
+	d.syncMu.Lock()
+	cfg, err := client.LoadConfig(d.paths.ConfigPath)
+	if err != nil {
+		d.syncMu.Unlock()
+		if os.IsNotExist(err) {
+			return d.Status(), errors.New("not enrolled yet")
+		}
+		return d.Status(), err
+	}
+	cfg.ExitNode = selected
+	if err := client.SaveConfig(d.paths.ConfigPath, cfg); err != nil {
+		d.syncMu.Unlock()
+		return d.Status(), fmt.Errorf("save exit node: %w", err)
+	}
+	d.syncMu.Unlock()
+	d.mu.Lock()
+	d.cfgExitNode = selected
+	d.status.ExitNode = selected
+	d.mu.Unlock()
+	d.updateEngineNetmap(nm)
+	return d.Status(), nil
+}
+
 func (d *Daemon) backgroundContext() context.Context {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -970,6 +1159,8 @@ func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MagicSock, error) {
 		OnPeerMessage: func(peerID string, msg disco.Message) {
 			go d.handlePQDiscoMessage(peerID, msg)
 		},
+		MachineKey: id.MachineKey(),
+		RelayURL:   d.resolveRelayURL(d.getNetmap()),
 	})
 	if err != nil {
 		return nil, err
@@ -977,6 +1168,9 @@ func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MagicSock, error) {
 	if err := m.Start(d.backgroundContext()); err != nil {
 		_ = m.Close()
 		return nil, err
+	}
+	if err := m.SetRelayURL(d.resolveRelayURL(d.getNetmap())); err != nil {
+		d.log.Debug("relay fallback configuration failed", "error", err)
 	}
 	m.UpdateNetmap(d.getNetmap())
 	d.mesh = m
@@ -1302,6 +1496,20 @@ func (d *Daemon) handleIPC(ctx context.Context, req api.IPCRequest) api.IPCRespo
 			return api.IPCResponse{OK: false, Error: "not enrolled yet: run `fencepost join <invite-link>` first", Status: &st}
 		}
 		return api.IPCResponse{OK: true, Message: "mesh metadata refreshed; " + st.DataPlane, Status: &st}
+	case api.IPCCommandExitNodeUse:
+		target := strings.TrimSpace(req.Target)
+		if target == "" {
+			st := d.Status()
+			return api.IPCResponse{OK: false, Error: "exit-node requires a node id/name or 'none'", Status: &st}
+		}
+		st, err := d.UseExitNode(target)
+		if err != nil {
+			return api.IPCResponse{OK: false, Error: d.formatError(err), Status: &st}
+		}
+		if st.ExitNode == "" {
+			return api.IPCResponse{OK: true, Message: "Exit node cleared; default route restored", Status: &st}
+		}
+		return api.IPCResponse{OK: true, Message: fmt.Sprintf("Exit node set to %s", st.ExitNode), Status: &st}
 	case api.IPCCommandStrataUse:
 		target := strings.TrimSpace(req.Target)
 		if target == "" {
@@ -1395,6 +1603,8 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 		}
 		d.ensureDataPlane(id, mesh)
 		d.syncPQPeers(d.getNetmap())
+	} else if d.opts.KernelWireGuard {
+		d.ensureDataPlane(id, nil)
 	}
 
 	hbCtx, hbCancel := context.WithTimeout(ctx, 15*time.Second)
@@ -1528,6 +1738,9 @@ func (d *Daemon) applyConfig(cfg *client.Config) {
 	if cfg.ActiveCluster != "" {
 		st.ActiveCluster = cfg.ActiveCluster
 	}
+	d.cfgRelayURL = cfg.RelayURL
+	d.cfgRelayPeer = cfg.RelayPeer
+	d.cfgExitNode = cfg.ExitNode
 	st.HeartbeatIntervalSeconds = cfg.HeartbeatIntervalSeconds
 	st.MaxOfflineCacheHours = cfg.MaxOfflineCacheHours
 	if !cfg.LastSync.IsZero() {
@@ -1539,21 +1752,25 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 	peers := make([]api.DaemonPeer, 0, len(nm.Peers))
 	for _, p := range nm.Peers {
 		peers = append(peers, api.DaemonPeer{
-			ID:          p.ID,
-			Hostname:    p.Hostname,
-			IPv4:        p.IPv4,
-			IPv6:        p.IPv6,
-			OS:          p.OS,
-			Tags:        append([]string(nil), p.Tags...),
-			Endpoints:   append([]string(nil), p.Endpoints...),
-			ClusterName: p.ClusterName,
+			ID:              p.ID,
+			Hostname:        p.Hostname,
+			IPv4:            p.IPv4,
+			IPv6:            p.IPv6,
+			OS:              p.OS,
+			Tags:            append([]string(nil), p.Tags...),
+			Endpoints:       append([]string(nil), p.Endpoints...),
+			ClusterName:     p.ClusterName,
+			AdvertiseRoutes: append([]string(nil), p.AdvertiseRoutes...),
+			ExitNode:        p.ExitNode,
 		})
 	}
 	clusters := strata.Clusters(nm)
 	d.mu.RLock()
 	selectedCluster := d.status.ActiveCluster
+	selectedExit := d.cfgExitNode
 	d.mu.RUnlock()
 	activeCluster := strata.ResolveActive(nm, selectedCluster)
+	activeExit := resolveExitNode(nm, selectedExit)
 	clusterInfo := make([]api.StrataCluster, 0, len(clusters))
 	for _, c := range clusters {
 		clusterInfo = append(clusterInfo, api.StrataCluster{
@@ -1569,6 +1786,9 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 	d.netmap = nm
 	st.ActiveCluster = activeCluster
 	st.StrataClusters = clusterInfo
+	st.ExitNode = activeExit
+	st.AdvertiseRoutes = append([]string(nil), nm.Self.AdvertiseRoutes...)
+	st.ExitNodeAdvertised = nm.Self.ExitNode
 	if nm.ETag != "" {
 		st.ETag = nm.ETag
 	}
@@ -1594,6 +1814,9 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 	}
 	d.mu.Unlock()
 	if mesh := d.meshPtr(); mesh != nil {
+		if err := mesh.SetRelayURL(d.resolveRelayURL(nm)); err != nil {
+			d.log.Debug("relay fallback configuration failed", "error", err)
+		}
 		mesh.UpdateNetmap(nm)
 	}
 	d.resolver.SetServedDomains(servedDomainsForNetmap(nm))
@@ -1758,6 +1981,12 @@ func (d *Daemon) setUnenrolled() {
 	d.status.HeartbeatIntervalSeconds = 0
 	d.status.ActiveCluster = ""
 	d.status.StrataClusters = nil
+	d.cfgRelayURL = ""
+	d.cfgRelayPeer = ""
+	d.cfgExitNode = ""
+	d.status.ExitNode = ""
+	d.status.AdvertiseRoutes = nil
+	d.status.ExitNodeAdvertised = false
 	d.fastPollUntil = time.Time{}
 	d.lastPublishedEndpoints = nil
 	d.netmap = nil

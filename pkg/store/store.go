@@ -140,6 +140,7 @@ func cloneNode(n *api.Node) *api.Node {
 	c := *n
 	c.Tags = cloneStrings(n.Tags)
 	c.Endpoints = cloneStrings(n.Endpoints)
+	c.AdvertiseRoutes = cloneStrings(n.AdvertiseRoutes)
 	if n.LeaseExpiresAt != nil {
 		lease := *n.LeaseExpiresAt
 		c.LeaseExpiresAt = &lease
@@ -150,6 +151,7 @@ func cloneNode(n *api.Node) *api.Node {
 func cloneNodeView(v api.NodeView) api.NodeView {
 	v.Tags = cloneStrings(v.Tags)
 	v.Endpoints = cloneStrings(v.Endpoints)
+	v.AdvertiseRoutes = cloneStrings(v.AdvertiseRoutes)
 	return v
 }
 

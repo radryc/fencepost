@@ -38,6 +38,11 @@ ingressHost: "ingress-nginx-controller.ingress-nginx.svc.cluster.local"
 #   - "4317=doctor-ingest.strata.svc.cluster.local:4317"
 staticForwards: []
 
+relay:
+  enabled: true
+  listen: ":41823"
+  servicePort: 41823
+
 health:
   listen: ":41822"
   livenessPath: /healthz

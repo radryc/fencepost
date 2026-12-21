@@ -7,6 +7,7 @@ package wgengine
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -23,6 +24,7 @@ import (
 	"github.com/radryc/fencepost/pkg/api"
 	"github.com/radryc/fencepost/pkg/disco"
 	"github.com/radryc/fencepost/pkg/nat"
+	"github.com/radryc/fencepost/pkg/relay"
 	"golang.zx2c4.com/wireguard/conn"
 )
 
@@ -55,6 +57,8 @@ type Config struct {
 	Now                func() time.Time
 	OnUpdate           func() // called after the published endpoint list changes
 	OnPeerMessage      func(peerID string, msg disco.Message)
+	RelayURL           string             // optional ws(s):// relay fallback endpoint
+	MachineKey         ed25519.PrivateKey // authenticates relay WebSocket handshakes
 }
 
 // PeerInfo is the netmap-derived data needed to probe a peer.
@@ -64,6 +68,8 @@ type PeerInfo struct {
 	IPv4        string
 	DiscoPub    [32]byte
 	HasDiscoKey bool
+	NodeKey     [32]byte
+	HasNodeKey  bool
 	Endpoints   []string
 }
 
@@ -111,6 +117,7 @@ type MagicSock struct {
 	started       bool
 	peers         map[string]PeerInfo
 	discoToPeer   map[[32]byte]string
+	nodeKeyToPeer map[[32]byte]string
 	paths         map[string]PathState
 	endpoints     []string
 	reflexive     netip.AddrPort
@@ -124,27 +131,50 @@ type MagicSock struct {
 	bindCh     chan wgPacket
 	bindClosed chan struct{}
 	bindOpen   bool
+
+	relayMu     sync.Mutex
+	relayClient *relay.Client
+	relayURL    string
+	relayCancel context.CancelFunc
+	relayWG     sync.WaitGroup
+	runCtx      context.Context
 }
 
 type wgPacket struct {
 	data []byte
 	from netip.AddrPort
+	ep   *magicEndpoint
 }
 
 type magicEndpoint struct {
-	dst netip.AddrPort
+	dst    netip.AddrPort
+	relay  bool
+	peerID string
 }
 
 var _ conn.Endpoint = (*magicEndpoint)(nil)
 
 func (e *magicEndpoint) ClearSrc()           {}
 func (e *magicEndpoint) SrcToString() string { return "" }
-func (e *magicEndpoint) DstToString() string { return e.dst.String() }
+func (e *magicEndpoint) DstToString() string {
+	if e.relay {
+		return "relay:" + e.peerID
+	}
+	return e.dst.String()
+}
 func (e *magicEndpoint) DstToBytes() []byte {
+	if e.relay {
+		return []byte("relay:" + e.peerID)
+	}
 	b, _ := e.dst.MarshalBinary()
 	return b
 }
-func (e *magicEndpoint) DstIP() netip.Addr { return e.dst.Addr() }
+func (e *magicEndpoint) DstIP() netip.Addr {
+	if e.relay {
+		return netip.Addr{}
+	}
+	return e.dst.Addr()
+}
 func (e *magicEndpoint) SrcIP() netip.Addr { return netip.Addr{} }
 
 // New validates cfg and constructs a MagicSock. Call Start to bind the UDP
@@ -190,6 +220,7 @@ func New(cfg Config) (*MagicSock, error) {
 		log:           cfg.Logger,
 		peers:         make(map[string]PeerInfo),
 		discoToPeer:   make(map[[32]byte]string),
+		nodeKeyToPeer: make(map[[32]byte]string),
 		paths:         make(map[string]PathState),
 		pendingSTUN:   make(map[[12]byte]chan stunResult),
 		pendingProbes: make(map[string]pendingProbe),
@@ -214,11 +245,17 @@ func (m *MagicSock) Start(ctx context.Context) error {
 	m.listenSpecific = isSpecificHost(m.cfg.ListenAddr)
 	runCtx, cancel := context.WithCancel(ctx)
 	m.cancel = cancel
+	m.runCtx = runCtx
 	m.bindResetLocked()
 	m.started = true
 	m.wg.Add(1)
 	go m.readLoop(runCtx)
 	m.mu.Unlock()
+	if strings.TrimSpace(m.cfg.RelayURL) != "" {
+		if err := m.SetRelayURL(m.cfg.RelayURL); err != nil {
+			m.log.Debug("relay fallback unavailable", "error", err)
+		}
+	}
 
 	// Initial discovery runs synchronously so endpoints are available before
 	// the first control-plane endpoint publish.
@@ -355,11 +392,151 @@ func (m *MagicSock) Close() error {
 	if cancel != nil {
 		cancel()
 	}
+	m.stopRelay()
 	if conn != nil {
 		_ = conn.Close()
 	}
 	m.wg.Wait()
 	return nil
+}
+
+func (m *MagicSock) stopRelay() {
+	m.relayMu.Lock()
+	cancel := m.relayCancel
+	client := m.relayClient
+	m.relayCancel = nil
+	m.relayClient = nil
+	m.relayURL = ""
+	m.relayMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+	m.relayWG.Wait()
+}
+
+// RelayEnabled reports whether a relay fallback endpoint is configured.
+func (m *MagicSock) RelayEnabled() bool {
+	m.relayMu.Lock()
+	defer m.relayMu.Unlock()
+	return m.relayURL != ""
+}
+
+// SetRelayURL enables, replaces, or disables the WebSocket relay fallback.
+func (m *MagicSock) SetRelayURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	m.relayMu.Lock()
+	if raw == m.relayURL && m.relayClient != nil {
+		m.relayMu.Unlock()
+		return nil
+	}
+	oldCancel := m.relayCancel
+	oldClient := m.relayClient
+	m.relayCancel = nil
+	m.relayClient = nil
+	m.relayURL = ""
+	if raw == "" {
+		m.relayMu.Unlock()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		if oldClient != nil {
+			_ = oldClient.Close()
+		}
+		m.relayWG.Wait()
+		return nil
+	}
+	if len(m.cfg.MachineKey) != ed25519.PrivateKeySize {
+		m.relayMu.Unlock()
+		return errors.New("wgengine: relay requires MachineKey")
+	}
+	client, err := relay.NewClient(raw, m.cfg.NodeID, m.cfg.MachineKey, m.log)
+	if err != nil {
+		m.relayMu.Unlock()
+		return err
+	}
+	m.mu.RLock()
+	parent := m.runCtx
+	m.mu.RUnlock()
+	if parent == nil {
+		parent = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(parent)
+	if err := client.Start(runCtx); err != nil {
+		cancel()
+		m.relayMu.Unlock()
+		return err
+	}
+	m.relayClient = client
+	m.relayURL = client.URL
+	m.relayCancel = cancel
+	m.relayWG.Add(1)
+	go func() {
+		defer m.relayWG.Done()
+		for {
+			select {
+			case frame := <-client.Recv():
+				m.handleRelayFrame(frame)
+			case <-runCtx.Done():
+				return
+			}
+		}
+	}()
+	m.relayMu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldClient != nil {
+		_ = oldClient.Close()
+	}
+	return nil
+}
+
+func (m *MagicSock) relayClientPtr() *relay.Client {
+	m.relayMu.Lock()
+	defer m.relayMu.Unlock()
+	return m.relayClient
+}
+
+func (m *MagicSock) handleRelayFrame(frame relay.Frame) {
+	m.mu.Lock()
+	peerID, ok := m.nodeKeyToPeer[frame.SrcKey]
+	var ch chan wgPacket
+	if ok {
+		path := m.paths[peerID]
+		path.LastRecv = m.cfg.Now()
+		if path.Type == "" || path.Type == PathNone {
+			path.Type = PathRelay
+			path.Endpoint = "relay"
+		}
+		m.paths[peerID] = path
+		ch = m.bindCh
+	}
+	m.mu.Unlock()
+	if !ok || ch == nil {
+		return
+	}
+	packet := wgPacket{data: frame.Payload, ep: &magicEndpoint{relay: true, peerID: peerID}}
+	select {
+	case ch <- packet:
+	default:
+	}
+}
+
+func (m *MagicSock) noteRelayPath(peerID string) {
+	m.mu.Lock()
+	if m.peers[peerID].ID != "" {
+		path := m.paths[peerID]
+		path.LastRecv = m.cfg.Now()
+		if path.Type == "" || path.Type == PathNone {
+			path.Type = PathRelay
+			path.Endpoint = "relay"
+		}
+		m.paths[peerID] = path
+	}
+	m.mu.Unlock()
 }
 
 // BindResetLocked closes the current WireGuard receive channel, unblocking any
@@ -413,7 +590,11 @@ func (b *magicBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 				}
 				n := copy(packets[0], pkt.data)
 				sizes[0] = n
-				eps[0] = &magicEndpoint{dst: pkt.from}
+				if pkt.ep != nil {
+					eps[0] = pkt.ep
+				} else {
+					eps[0] = &magicEndpoint{dst: pkt.from}
+				}
 				return 1, nil
 			case <-closed:
 				return 0, net.ErrClosed
@@ -439,6 +620,31 @@ func (b *magicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return errors.New("wgengine: unexpected endpoint type")
 	}
 	m := b.m
+	if me.relay {
+		if me.peerID == "" {
+			return errors.New("wgengine: relay endpoint missing peer id")
+		}
+		m.mu.RLock()
+		peer, ok := m.peers[me.peerID]
+		m.mu.RUnlock()
+		if !ok || !peer.HasNodeKey {
+			return fmt.Errorf("wgengine: unknown relay peer %q", me.peerID)
+		}
+		client := m.relayClientPtr()
+		if client == nil {
+			return relay.ErrNotConnected
+		}
+		for _, buf := range bufs {
+			if len(buf) == 0 {
+				continue
+			}
+			if err := client.Send(peer.NodeKey, buf); err != nil {
+				return err
+			}
+		}
+		m.noteRelayPath(me.peerID)
+		return nil
+	}
 	m.mu.RLock()
 	pc := m.conn
 	m.mu.RUnlock()
@@ -458,6 +664,13 @@ func (b *magicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 }
 
 func (b *magicBind) ParseEndpoint(s string) (conn.Endpoint, error) {
+	if strings.HasPrefix(s, "relay:") {
+		peerID := strings.TrimSpace(strings.TrimPrefix(s, "relay:"))
+		if peerID == "" {
+			return nil, fmt.Errorf("wgengine: invalid relay endpoint %q", s)
+		}
+		return &magicEndpoint{relay: true, peerID: peerID}, nil
+	}
 	cands := parseCandidateEndpoints([]string{s})
 	if len(cands) == 0 {
 		return nil, fmt.Errorf("wgengine: invalid endpoint %q", s)
@@ -529,12 +742,14 @@ func (m *MagicSock) UpdateNetmap(nm *api.Netmap) {
 		m.mu.Lock()
 		m.peers = make(map[string]PeerInfo)
 		m.discoToPeer = make(map[[32]byte]string)
+		m.nodeKeyToPeer = make(map[[32]byte]string)
 		m.paths = make(map[string]PathState)
 		m.mu.Unlock()
 		return
 	}
 	peers := make(map[string]PeerInfo, len(nm.Peers))
 	discoToPeer := make(map[[32]byte]string, len(nm.Peers))
+	nodeKeyToPeer := make(map[[32]byte]string, len(nm.Peers))
 	for _, v := range nm.Peers {
 		info := PeerInfo{
 			ID:        v.ID,
@@ -547,6 +762,11 @@ func (m *MagicSock) UpdateNetmap(nm *api.Netmap) {
 			info.HasDiscoKey = true
 			discoToPeer[pub] = v.ID
 		}
+		if key, ok := decodeNodeKeyBytes(v.NodeKey); ok {
+			info.NodeKey = key
+			info.HasNodeKey = true
+			nodeKeyToPeer[key] = v.ID
+		}
 		peers[v.ID] = info
 	}
 	m.mu.Lock()
@@ -557,13 +777,15 @@ func (m *MagicSock) UpdateNetmap(nm *api.Netmap) {
 			continue
 		}
 		oldPeer, ok := m.peers[id]
-		if !ok || oldPeer.DiscoPub != newPeer.DiscoPub || oldPeer.HasDiscoKey != newPeer.HasDiscoKey {
+		if !ok || oldPeer.DiscoPub != newPeer.DiscoPub || oldPeer.HasDiscoKey != newPeer.HasDiscoKey ||
+			oldPeer.NodeKey != newPeer.NodeKey || oldPeer.HasNodeKey != newPeer.HasNodeKey {
 			continue // key rotation or first sighting invalidates stale path
 		}
 		newPaths[id] = path
 	}
 	m.peers = peers
 	m.discoToPeer = discoToPeer
+	m.nodeKeyToPeer = nodeKeyToPeer
 	m.paths = newPaths
 	m.mu.Unlock()
 }
@@ -1165,6 +1387,22 @@ func decodeDiscoKey(s string) ([32]byte, bool) {
 	}
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
 		raw, err := enc.DecodeString(s)
+		if err == nil && len(raw) == 32 {
+			copy(out[:], raw)
+			return out, true
+		}
+	}
+	return out, false
+}
+
+func decodeNodeKeyBytes(encoded string) ([32]byte, bool) {
+	var out [32]byte
+	encoded = strings.TrimSpace(encoded)
+	if encoded == "" {
+		return out, false
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+		raw, err := enc.DecodeString(encoded)
 		if err == nil && len(raw) == 32 {
 			copy(out[:], raw)
 			return out, true

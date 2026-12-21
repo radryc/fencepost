@@ -84,6 +84,12 @@ func printDaemonStatus(st *api.DaemonStatus, asJSON bool) {
 		if p.PathEndpoint != "" {
 			detail += " via " + p.PathEndpoint
 		}
+		if p.ExitNode {
+			detail += " [exit-node]"
+		}
+		if len(p.AdvertiseRoutes) > 0 {
+			detail += " routes=" + strings.Join(p.AdvertiseRoutes, ",")
+		}
 		fmt.Println(detail)
 	}
 	if len(st.Endpoints) > 0 {
@@ -120,6 +126,15 @@ func printDaemonStatus(st *api.DaemonStatus, asJSON bool) {
 	}
 	if st.PendingPunches > 0 {
 		fmt.Printf("  Pending punch:  %d signal(s)\n", st.PendingPunches)
+	}
+	if st.ExitNode != "" {
+		fmt.Printf("  Exit node:      %s\n", st.ExitNode)
+	}
+	if st.ExitNodeAdvertised {
+		fmt.Println("  Exit advertise: yes")
+	}
+	if len(st.AdvertiseRoutes) > 0 {
+		fmt.Printf("  Advertised nets:%s\n", strings.Join(st.AdvertiseRoutes, ", "))
 	}
 	if st.ActiveCluster != "" {
 		ip := ""

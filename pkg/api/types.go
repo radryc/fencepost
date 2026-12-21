@@ -92,6 +92,8 @@ type Node struct {
 	Tags            []string   `json:"tags,omitempty"`
 	ClusterName     string     `json:"clusterName,omitempty"`
 	RelayPeer       bool       `json:"relayPeer,omitempty"`
+	AdvertiseRoutes []string   `json:"advertiseRoutes,omitempty"`
+	ExitNode        bool       `json:"exitNode,omitempty"`
 	Ephemeral       bool       `json:"ephemeral,omitempty"`
 	LeaseTTLSeconds int        `json:"leaseTtlSeconds,omitempty"`
 	LeaseExpiresAt  *time.Time `json:"leaseExpiresAt,omitempty"`
@@ -152,22 +154,24 @@ type NetworkInfo struct {
 
 // NodeView is the peer-visible portion of a node.
 type NodeView struct {
-	ID            string   `json:"id"`
-	Hostname      string   `json:"hostname"`
-	IPv4          string   `json:"ipv4"`
-	IPv6          string   `json:"ipv6,omitempty"`
-	OwnerUID      string   `json:"ownerUid,omitempty"`
-	MachineKey    string   `json:"machineKey"`
-	NodeKey       string   `json:"nodeKey"`
-	DiscoKey      string   `json:"discoKey"`
-	PQPublicKey   string   `json:"pqPublicKey,omitempty"`
-	OS            string   `json:"os"`
-	ClientVersion string   `json:"clientVersion,omitempty"`
-	Tags          []string `json:"tags,omitempty"`
-	ClusterName   string   `json:"clusterName,omitempty"`
-	RelayPeer     bool     `json:"relayPeer,omitempty"`
-	Ephemeral     bool     `json:"ephemeral,omitempty"`
-	Endpoints     []string `json:"endpoints,omitempty"`
+	ID              string   `json:"id"`
+	Hostname        string   `json:"hostname"`
+	IPv4            string   `json:"ipv4"`
+	IPv6            string   `json:"ipv6,omitempty"`
+	OwnerUID        string   `json:"ownerUid,omitempty"`
+	MachineKey      string   `json:"machineKey"`
+	NodeKey         string   `json:"nodeKey"`
+	DiscoKey        string   `json:"discoKey"`
+	PQPublicKey     string   `json:"pqPublicKey,omitempty"`
+	OS              string   `json:"os"`
+	ClientVersion   string   `json:"clientVersion,omitempty"`
+	Tags            []string `json:"tags,omitempty"`
+	ClusterName     string   `json:"clusterName,omitempty"`
+	RelayPeer       bool     `json:"relayPeer,omitempty"`
+	AdvertiseRoutes []string `json:"advertiseRoutes,omitempty"`
+	ExitNode        bool     `json:"exitNode,omitempty"`
+	Ephemeral       bool     `json:"ephemeral,omitempty"`
+	Endpoints       []string `json:"endpoints,omitempty"`
 }
 
 // Snapshot is the materialized, presence-free view of a network. It is
@@ -217,6 +221,8 @@ type RegisterRequest struct {
 	Tags            []string `json:"tags,omitempty"`
 	ClusterName     string   `json:"clusterName,omitempty"`
 	RelayPeer       bool     `json:"relayPeer,omitempty"`
+	AdvertiseRoutes []string `json:"advertiseRoutes,omitempty"`
+	ExitNode        bool     `json:"exitNode,omitempty"`
 	Ephemeral       bool     `json:"ephemeral,omitempty"`
 	LeaseTTLSeconds int      `json:"leaseTtlSec,omitempty"`
 	Endpoints       []string `json:"endpoints,omitempty"`

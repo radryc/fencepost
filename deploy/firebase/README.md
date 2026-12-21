@@ -19,14 +19,15 @@
      --region "$REGION" \
      --allow-unauthenticated \
      --min-instances 0 \
-     --set-env-vars "FENCEPOST_DOMAIN=$DOMAIN,FENCEPOST_API_URL=https://api.$DOMAIN,FENCEPOST_STORE=sqlite,FENCEPOST_SQLITE_PATH=/var/lib/fencepost/control.db"
+     --set-env-vars "FENCEPOST_DOMAIN=$DOMAIN,FENCEPOST_API_URL=https://api.$DOMAIN,FENCEPOST_STORE=firestore,FENCEPOST_GCP_PROJECT=$GCP_PROJECT,FENCEPOST_AUTH_MODE=firebase,FENCEPOST_PLATFORM_ADMINS=admin@example.com"
    ```
 
 4. Build the Web Console static assets with a runtime `config.json`:
 
    ```bash
    cp web/config.example.json web/config.json
-   # edit web/config.json: apiUrl=https://api.$DOMAIN, authMode=invite
+   # edit web/config.json: apiUrl=https://api.$DOMAIN, authMode=firebase,
+   # firebase={apiKey,authDomain,projectId,appId,messagingSenderId,provider}
    firebase deploy --only hosting
    ```
 
@@ -41,4 +42,4 @@
    fencepost invite create acme --max-uses 1 --control-url https://api.$DOMAIN
    ```
 
-Note: `--auth-mode=oidc` verifies OIDC bearer tokens for platform admins and tenant roles, and `--auth-mode=invite` with the admin token covers self-hosted deployments. The Firestore store backend and Firebase SDK browser popup login in the Web Console are still pending milestones; the current binary supports `memory`, `sqlite`, and `monofs` stores.
+Supported stores: `memory`, `sqlite`, `monofs`, and `firestore` (`--gcp-project` required for Firestore). Auth modes: `invite` (admin token), `oidc` (`--oidc-issuer`/`--oidc-audience`), and `firebase` (`--gcp-project`; verifies Firebase Auth ID tokens and authorizes platform admins/tenant roles). The static Web Console supports runtime-configured Firebase popup login (`config.json.firebase`) as well as pasting a bearer token. The Firestore adapter currently stores a compact transactional control-plane state document (`fencepost/state`); see docs/testing.md for verification commands and limitations.

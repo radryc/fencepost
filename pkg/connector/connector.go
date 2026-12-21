@@ -22,6 +22,7 @@ import (
 	"github.com/radryc/fencepost/pkg/daemon"
 	"github.com/radryc/fencepost/pkg/keys"
 	"github.com/radryc/fencepost/pkg/lbedge"
+	"github.com/radryc/fencepost/pkg/relay"
 	"github.com/radryc/fencepost/pkg/strata"
 	"github.com/radryc/fencepost/pkg/version"
 	"github.com/radryc/fencepost/pkg/wgengine"
@@ -59,6 +60,7 @@ type Options struct {
 	LBPollInterval  time.Duration
 
 	HealthListen string
+	RelayListen  string // optional local TCP address serving /v1/relay/ws (for example :41823)
 	NewTUN       TUNFactory
 	NewGateway   func(GatewayOptions) (*Gateway, error)
 }
@@ -199,10 +201,46 @@ func (c *Connector) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	relaySrv, relayLn, err := c.startRelay(ctx, d)
+	if err != nil {
+		return err
+	}
+	if relaySrv != nil {
+		defer func() {
+			shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = relaySrv.Shutdown(shCtx)
+			if relayLn != nil {
+				_ = relayLn.Close()
+			}
+		}()
+	}
 	c.log.Info("fencepost-connector starting",
 		"nodeId", id.NodeID, "ipv4", cfg.IPv4, "cluster", c.clusterNameForLog(cfg),
-		"lbRegistry", lbURL, "lbAccount", c.opts.LBAccount)
+		"lbRegistry", lbURL, "lbAccount", c.opts.LBAccount, "relayListen", c.opts.RelayListen)
 	return d.Run(ctx)
+}
+
+func (c *Connector) startRelay(ctx context.Context, d *daemon.Daemon) (*http.Server, net.Listener, error) {
+	addr := strings.TrimSpace(c.opts.RelayListen)
+	if addr == "" {
+		return nil, nil, nil
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("connector: bind relay listener %s: %w", addr, err)
+	}
+	mux := http.NewServeMux()
+	rs := relay.NewServer(relay.NewNetmapDirectory(d.CurrentNetmap))
+	rs.Logger = c.log
+	mux.Handle(relay.Path, rs.Handler())
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			c.log.Debug("connector relay server exited", "error", err)
+		}
+	}()
+	return srv, ln, nil
 }
 
 func (c *Connector) clusterNameForLog(_ *client.Config) string {

@@ -154,6 +154,7 @@ func main() {
 	mtu := fs.Int("mtu", 1280, "tunnel MTU (env FENCEPOST_MTU)")
 	heartbeatStr := fs.String("heartbeat-interval", envOr("FENCEPOST_HEARTBEAT_INTERVAL", ""), "override control-plane heartbeat interval (env FENCEPOST_HEARTBEAT_INTERVAL)")
 	healthListen := fs.String("health-listen", envOr("FENCEPOST_HEALTH_LISTEN", ":41822"), "local health probe HTTP listen address, or 'off' (env FENCEPOST_HEALTH_LISTEN)")
+	relayListen := fs.String("relay-listen", envOr("FENCEPOST_RELAY_LISTEN", ":41823"), "local TCP listen address serving /v1/relay/ws for public ingress/Tunnel fallback, or 'off' (env FENCEPOST_RELAY_LISTEN)")
 
 	lbRegistry := fs.String("lb-registry", envOr("FENCEPOST_LB_REGISTRY", "http://lb-edge.strata.svc.cluster.local:18081/services"), "lb-edge registry URL or 'off' (env FENCEPOST_LB_REGISTRY)")
 	lbToken := fs.String("lb-token", envAny([]string{"FENCEPOST_LB_TOKEN", "LB_REGISTRY_TOKEN"}, ""), "optional bearer token for lb-edge registry (env FENCEPOST_LB_TOKEN / LB_REGISTRY_TOKEN)")
@@ -227,6 +228,11 @@ func main() {
 	case "off", "disabled", "none":
 		healthAddr = ""
 	}
+	relayAddr := strings.TrimSpace(*relayListen)
+	switch strings.ToLower(relayAddr) {
+	case "off", "disabled", "none":
+		relayAddr = ""
+	}
 	stateDirResolved := client.ResolveStateDir(*stateDir)
 
 	var store connector.StateStore
@@ -260,6 +266,7 @@ func main() {
 		StaticForwards:     forwards,
 		LBPollInterval:     lbPoll,
 		HealthListen:       healthAddr,
+		RelayListen:        relayAddr,
 		NewTUN:             newNetstack,
 	})
 	if err != nil {
