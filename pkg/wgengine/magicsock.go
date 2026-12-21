@@ -47,6 +47,10 @@ type Config struct {
 	LocalCheckInterval time.Duration
 	DebounceInterval   time.Duration
 	ProbeTimeout       time.Duration
+	PortMapping        bool
+	PortMapLifetime    time.Duration
+	PortMapClientIP    netip.Addr // optional override for the UPnP internal client IP
+	AutoMapper         *nat.AutoMapper
 	Logger             *slog.Logger
 	Now                func() time.Time
 	OnUpdate           func() // called after the published endpoint list changes
@@ -114,6 +118,7 @@ type MagicSock struct {
 	lastNotify    time.Time
 	pendingSTUN   map[[12]byte]chan stunResult
 	pendingProbes map[string]pendingProbe
+	mapped        netip.AddrPort
 
 	bindCh     chan wgPacket
 	bindClosed chan struct{}
@@ -169,6 +174,9 @@ func New(cfg Config) (*MagicSock, error) {
 	if cfg.ProbeTimeout <= 0 {
 		cfg.ProbeTimeout = 2 * time.Second
 	}
+	if cfg.PortMapLifetime <= 0 {
+		cfg.PortMapLifetime = time.Hour
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -222,7 +230,111 @@ func (m *MagicSock) Start(ctx context.Context) error {
 	}
 	m.wg.Add(1)
 	go m.refreshLoop(runCtx)
+	if m.cfg.PortMapping {
+		m.wg.Add(1)
+		go m.portMappingLoop(runCtx)
+	}
 	return nil
+}
+
+func (m *MagicSock) portMappingClientIP() netip.Addr {
+	m.mu.RLock()
+	override := m.cfg.PortMapClientIP
+	local := m.localAddr
+	specific := m.listenSpecific
+	m.mu.RUnlock()
+	if override.IsValid() {
+		return override.Unmap()
+	}
+	if specific {
+		ip := local.Addr().Unmap()
+		if ip.IsLoopback() || !ip.Is4() {
+			return netip.Addr{}
+		}
+		return ip
+	}
+	for _, ep := range m.localEndpoints() {
+		ap, err := netip.ParseAddrPort(ep)
+		if err != nil || ap.Addr().IsLoopback() || !ap.Addr().Is4() {
+			continue
+		}
+		return ap.Addr().Unmap()
+	}
+	return netip.Addr{}
+}
+
+func (m *MagicSock) portMappingLoop(ctx context.Context) {
+	defer m.wg.Done()
+	lifetime := m.cfg.PortMapLifetime
+	if lifetime <= 0 {
+		lifetime = time.Hour
+	}
+	var active *nat.ActiveMapping
+	defer func() {
+		if active != nil {
+			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = active.Close(rctx)
+			cancel()
+		}
+	}()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		clientIP := m.portMappingClientIP()
+		if !clientIP.IsValid() {
+			m.log.Debug("automatic port mapping skipped: no suitable non-loopback IPv4 client address")
+			return
+		}
+		mapper := m.cfg.AutoMapper
+		if mapper == nil {
+			mapper = &nat.AutoMapper{Timeout: 2 * time.Second}
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		am, err := mapper.OpenMapping(attemptCtx, clientIP, m.LocalAddr().Port(), lifetime)
+		cancel()
+		wait := 5 * time.Minute
+		if err == nil && am != nil {
+			// A renewal of the same internal port replaces the previous
+			// mapping without unmapping it (which would delete the new one).
+			active = am
+			if ep, ok := am.ExternalEndpoint(); ok {
+				m.setMappedEndpoint(ctx, ep)
+			}
+			wait = am.Mapping.Lifetime / 2
+			if wait < time.Minute {
+				wait = time.Minute
+			}
+		} else {
+			m.log.Debug("automatic port mapping attempt failed", "error", err)
+			if wait > lifetime/2 {
+				wait = lifetime / 2
+			}
+			if wait < time.Minute {
+				wait = time.Minute
+			}
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (m *MagicSock) setMappedEndpoint(ctx context.Context, ep netip.AddrPort) {
+	m.mu.Lock()
+	if m.mapped == ep {
+		m.mu.Unlock()
+		return
+	}
+	m.mapped = ep
+	m.mu.Unlock()
+	discCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_, _, _ = m.discoverAndApply(discCtx, true, true)
+	cancel()
 }
 
 // Close stops readers/loops and closes the UDP socket. It is safe to call
@@ -493,6 +605,9 @@ func (m *MagicSock) refreshLoop(ctx context.Context) {
 
 func (m *MagicSock) discoverAndApply(ctx context.Context, forceNotify, skipSTUN bool) ([]string, netip.AddrPort, error) {
 	local := m.localEndpoints()
+	m.mu.RLock()
+	mapped := m.mapped
+	m.mu.RUnlock()
 	var reflexive netip.AddrPort
 	mapping := nat.MappingUnknown
 	if len(m.cfg.STUNServers) > 0 && !skipSTUN {
@@ -556,6 +671,14 @@ func (m *MagicSock) discoverAndApply(ctx context.Context, forceNotify, skipSTUN 
 	if reflexive.IsValid() {
 		ep := reflexive.String()
 		if _, ok := seen[ep]; !ok {
+			seen[ep] = struct{}{}
+			endpoints = append(endpoints, ep)
+		}
+	}
+	if mapped.IsValid() {
+		ep := mapped.String()
+		if _, ok := seen[ep]; !ok {
+			seen[ep] = struct{}{}
 			endpoints = append(endpoints, ep)
 		}
 	}

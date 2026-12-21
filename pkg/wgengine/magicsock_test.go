@@ -3,11 +3,15 @@ package wgengine
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -244,6 +248,80 @@ func startTestSTUN(t *testing.T, mapped netip.AddrPort) string {
 		<-done
 	})
 	return pc.LocalAddr().String()
+}
+
+func TestMagicSockAutomaticPortMapping(t *testing.T) {
+	var mu sync.Mutex
+	added, deleted := false, false
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/desc.xml" {
+			io.WriteString(w, `<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>`)
+			return
+		}
+		action := r.Header.Get("SOAPAction")
+		w.Header().Set("Content-Type", "text/xml")
+		mu.Lock()
+		switch {
+		case strings.Contains(action, "GetExternalIPAddress"):
+			io.WriteString(w, `<root><NewExternalIPAddress>198.51.100.7</NewExternalIPAddress></root>`)
+		case strings.Contains(action, "AddPortMapping"):
+			added = true
+			io.WriteString(w, `<ok/>`)
+		case strings.Contains(action, "DeletePortMapping"):
+			deleted = true
+			io.WriteString(w, `<ok/>`)
+		}
+		mu.Unlock()
+	}))
+	defer ts.Close()
+
+	id := newKeyIdentity(t)
+	mapper := &nat.AutoMapper{
+		Gateway:        func(context.Context) (netip.Addr, error) { return netip.Addr{}, errors.New("no gateway") },
+		DescriptionURL: ts.URL + "/desc.xml",
+		Timeout:        time.Second,
+	}
+	sock, err := New(Config{
+		NodeID: "mapped-node", DiscoKey: id.DiscoKey(), ListenAddr: "127.0.0.1:0",
+		PortMapping: true, PortMapLifetime: time.Hour,
+		PortMapClientIP:  netip.MustParseAddr("192.168.1.42"),
+		AutoMapper:       mapper,
+		DebounceInterval: 0, ProbeTimeout: 500 * time.Millisecond, Logger: quietLog(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sock.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wantPrefix := "198.51.100.7:"
+	waitFor(t, "mapped endpoint advertised", func() bool {
+		for _, ep := range sock.Endpoints() {
+			if strings.HasPrefix(ep, wantPrefix) {
+				return true
+			}
+		}
+		return false
+	})
+	localPort := sock.LocalAddr().Port()
+	expected := netip.AddrPortFrom(netip.MustParseAddr("198.51.100.7"), localPort).String()
+	found := false
+	for _, ep := range sock.Endpoints() {
+		if ep == expected {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("endpoints = %v, want mapped %s", sock.Endpoints(), expected)
+	}
+	if err := sock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !added || !deleted {
+		t.Fatalf("UPnP calls added=%v deleted=%v, want both true", added, deleted)
+	}
 }
 
 func TestMagicSockRejectsInvalidConfigAndPeerKey(t *testing.T) {

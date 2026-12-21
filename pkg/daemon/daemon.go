@@ -44,6 +44,7 @@ type Options struct {
 	DiscoRefreshInterval time.Duration
 	EndpointDebounce     time.Duration
 	DiscoProbeTimeout    time.Duration
+	PortMapping          bool
 	FastPollInterval     time.Duration
 	PunchLeadTime        time.Duration
 	TUNName              string                                                // TUN/Wintun interface name; "" / "off" disables the data plane
@@ -645,6 +646,7 @@ func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MagicSock, error) {
 		RefreshInterval:  d.opts.DiscoRefreshInterval,
 		DebounceInterval: d.opts.EndpointDebounce,
 		ProbeTimeout:     d.opts.DiscoProbeTimeout,
+		PortMapping:      d.opts.PortMapping,
 		Logger:           d.log,
 		Now:              d.now,
 		OnUpdate: func() {

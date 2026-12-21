@@ -36,7 +36,7 @@ go test -v ./pkg/policy ./pkg/filter ./pkg/tun ./pkg/ipc
 | `pkg/ipc` | Unix socket permissions, stale socket cleanup, malformed requests, panic recovery, client calls. |
 | `pkg/daemon` | Enrollment/late enrollment, heartbeat/netmap loop, offline cache restore, MagicDNS, events, revocation, down/up suspension, mesh ping/punch, data-plane engine wiring and graceful TUN failure. |
 | `pkg/wgengine` | MagicSock endpoint discovery/STUN/probing/netmap updates, port fallback, full WireGuard packet exchange over MagicSock with in-memory TUNs, ACL fail-closed behavior, engine OS/DNS error surfacing. |
-| `pkg/nat` | STUN request/response parsing, XOR-MAPPED-ADDRESS/MAPPED-ADDRESS, NAT mapping classification, timeouts/cancellation. |
+| `pkg/nat` | STUN request/response parsing, XOR-MAPPED-ADDRESS/MAPPED-ADDRESS, NAT mapping classification, timeouts/cancellation, NAT-PMP map/unmap, UPnP IGD description/SOAP mapping, auto-mapper fallback. |
 | `pkg/disco` | NaCl-box Ping/Pong framing, tamper/wrong-key rejection, UDP server probing. |
 | `pkg/policy` | ACL schema validation, selector/port/group matching, rule ordering, default deny, fail-closed invalid policies. |
 | `pkg/filter` | Receiver-side TUN write filtering, allowed/denied TCP ports, malformed packet drop, deny-all, offset handling. |

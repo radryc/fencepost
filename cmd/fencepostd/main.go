@@ -73,6 +73,16 @@ func main() {
 	stunList := fs.String("stun", envOr("FENCEPOST_STUN_SERVERS", "stun.cloudflare.com:3478,stun.l.google.com:19302"), "comma-separated STUN servers for reflexive discovery (env FENCEPOST_STUN_SERVERS)")
 	tunName := fs.String("tun", envOr("FENCEPOST_TUN", "fp0"), "TUN interface name, or 'off' to disable the WireGuard data plane (env FENCEPOST_TUN)")
 	mtu := fs.Int("mtu", defaultMTU, "tunnel MTU (env FENCEPOST_MTU)")
+	portMapDefault := true
+	if v := envOr("FENCEPOST_PORT_MAPPING", ""); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fencepostd: invalid FENCEPOST_PORT_MAPPING:", v)
+			os.Exit(2)
+		}
+		portMapDefault = b
+	}
+	portMapping := fs.Bool("port-mapping", portMapDefault, "attempt automatic NAT-PMP/UPnP UDP port mapping (env FENCEPOST_PORT_MAPPING)")
 	heartbeatStr := fs.String("heartbeat-interval", envOr("FENCEPOST_HEARTBEAT_INTERVAL", ""), "override control-plane heartbeat interval, e.g. 120s (env FENCEPOST_HEARTBEAT_INTERVAL)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -116,6 +126,7 @@ func main() {
 		STUNServers:       splitList(*stunList),
 		TUNName:           strings.TrimSpace(*tunName),
 		TUNMTU:            *mtu,
+		PortMapping:       *portMapping,
 		HeartbeatInterval: heartbeatOverride,
 		Logger:            logger,
 	}
@@ -134,6 +145,7 @@ func main() {
 		"stunServers", len(opts.STUNServers),
 		"tun", opts.TUNName,
 		"mtu", opts.TUNMTU,
+		"portMapping", opts.PortMapping,
 		"dataPlane", daemon.DataPlaneInactive,
 	)
 
