@@ -480,6 +480,19 @@ Both Linux and Windows split Fencepost into a privileged background service (`fe
 
 > **IPC Privilege Boundary:** Day-to-day commands (`up`, `down`, `status`, `sync`, `strata use`, `doctor`, `ping`) work unprivileged via the local IPC channel. However, **changing `--control-url` or joining/re-enrolling against a different control server requires OS elevation** (`sudo`/root on Linux, UAC/Administrators on Windows) so an unprivileged process running as the desktop user cannot silently hijack machine-wide `*.strata.local` split-DNS.
 
+### Optional System Tray Helper (Phase 4)
+
+On Windows, `fencepostd` runs as a background service and publishes connection and security events over its local named pipe. An optional per-user tray helper displays taskbar notifications for those events and provides quick status/actions.
+
+- `fencepostd` remains the always-on background service and owns the TUN/Wintun device, control-plane sync, local netmap cache, and IPC endpoint. The tray UI is never part of the privileged service process.
+- A lightweight per-user tray helper starts in the interactive login session, connects to `fencepostd`, and shows taskbar/tray notifications for:
+  - VPN connected/disconnected
+  - Node revoked or key rejected
+  - Offline netmap cache expired
+  - Updates required / doctor warnings
+- Clicking a notification opens `fencepost status` details or the relevant fix action.
+- Tray notifications and the helper remain optional for headless or server installs and are grouped under the Phase 4 system tray milestone. Linux servers and CLI-only deployments continue to operate normally without any tray component.
+
 ### Platform Matrix & OS-Specific Engineering
 
 #### Ubuntu (22.04 LTS / 24.04 LTS+, `amd64` / `arm64`)
@@ -859,7 +872,7 @@ fencepost/
 | **Phase 1: Core P2P Mesh MVP** | `fencepost-control` (`/.well-known/fencepost`, multi-tenant accounts + atomic `maxEndpoints` quota enforcement, Ed25519 `MachineKey` request signing, device auth + invites, Firestore store with materialized `snapshots/latest` + warm cache, conditional `ETag`/`304` netmap pulls, 120s presence heartbeat with embedded atomic-pop `pendingPunches`), `fencepostd` + `fencepost` CLI (`join <invite>`, first-run prompt `up`, `doctor`, `tenant`, `wireguard-go`, `MagicSock` on `100.120.0.0/13` / UDP `41820` + CGNAT uplink exclusion, LAN + UPnP/NAT-PMP + two-phase STUN/Disco hole punching, local cached netmap) on **Ubuntu, Fedora, and Windows**. | Windows, Ubuntu, and Fedora join via 1-paste `fencepost join <invite>` or `fencepost up`, coexist cleanly with Tailscale, connect directly P2P over LAN (even offline within cache TTL), enforce tenant `maxEndpoints` atomically, and hole-punch via two-phase rendezvous with zero control-plane VPN payload traffic. |
 | **Phase 2: MagicDNS, Strata Gateway, SQLite, ACLs & Web Console** | Embedded `100.120.0.53` split-DNS (`systemd-resolved` + Windows NRPT + search suffix + `doctor` checks for `nsswitch`/DoH), **pure-Go `--store=sqlite` (`modernc.org/sqlite`) + `--auth-mode=invite|oidc`**, **baseline receiver-side ACL enforcement (`pkg/filter`)**, stateful `fencepost-connector` (`gvisor/netstack`, Secret/PVC keys, single-owner `lb-edge` port routing, `/v1/relay/ws` authenticated fallback, optional `kind` UDP mapping), `fencepost lb list`, `fencepost strata use`, plug-and-play `strata up --vpn` (persistent out-of-band control URL), and static Web Console (`web/`, runtime `/config.json`, **Tenants & Endpoint Quotas** view). | User runs `strata up --vpn`, pastes the printed `fencepost join` command, and opens `guardian.strata.local`, `monofs.strata.local`, `doctor.strata.local`, `authentik.strata.local`, and dynamic `lb-edge` ports from Windows/Ubuntu/Fedora with **zero `/etc/hosts` edits, zero `kubectl port-forward`, and persistent control-plane access after join**. Two kind clusters peer via VPN names instead of NodePorts. |
 | **Phase 3: Packaging, Hardening, PQ-PSK & MonoFS Mode** | Signed `.deb`/`.rpm`/`.msi` + APT/DNF/`winget`, Fedora SELinux `fencepost.te` (`var_lib`/`var_run`/`etc`) + dynamic `firewalld` port registration, multi-hop `--relay-peer` hardening, **ephemeral ML-KEM-768 PQ-PSK** 2-phase commit rotation, Cloudflare DNS-01 ACME HTTPS certs, `--store=monofs` CAS backend. | Fresh Ubuntu 24.04, Fedora 40 (SELinux enforcing + firewalld active), and Windows 11 install cleanly in < 1 minute; PQ-PSK rotates directly P2P without dropping TCP sessions. |
-| **Phase 4: Polish & Observability** | Optional Windows/Linux system tray app, Doctor OTLP telemetry export (peer RTT, path type, tunnel health), optional Linux kernel WireGuard fast-path, exit nodes, key transparency log. | Full visibility of mesh health inside Strata's Doctor dashboard. |
+| **Phase 4: Polish & Observability** | Optional per-user system tray helper (Windows tray helper consumes `fencepostd` named-pipe connection/security events, with Linux desktop equivalent optional; never required on headless/server installs), Doctor OTLP telemetry export (peer RTT, path type, tunnel health), optional Linux kernel WireGuard fast-path, exit nodes, key transparency log. | Full visibility of mesh health inside Strata's Doctor dashboard. |
 | **Phase 5: Mobile (Android)** | Android client using `VpnService` TUN file descriptor bridged via `gomobile` into the same pure-Go `wireguard-go`, `MagicSock`, and `MagicDNS` packages, with **1-tap `fencepost://` / QR code invite onboarding**. | Android device joins mesh in one scan/tap, resolves `*.strata.local` / `*.fp.internal`, and roams cleanly between Wi-Fi and cellular via P2P re-punch (or optional authenticated relay fallback). |
 
 ### Testing & Verification Strategy

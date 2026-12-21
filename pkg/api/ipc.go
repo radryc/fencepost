@@ -7,24 +7,60 @@ import "time"
 const (
 	IPCCommandStatus = "status"
 	IPCCommandSync   = "sync"
+	IPCCommandEvents = "events"
 	IPCCommandPing   = "ping"
 	IPCCommandUp     = "up"
 	IPCCommandDown   = "down"
 )
 
+// Daemon event types published over local IPC for optional UI helpers such as
+// the Phase 4 per-user system tray. fencepostd itself does not depend on any
+// GUI process or notification channel.
+const (
+	DaemonEventConnected      = "connected"
+	DaemonEventDisconnected   = "disconnected"
+	DaemonEventNodeRevoked    = "node_revoked"
+	DaemonEventKeyRejected    = "key_rejected"
+	DaemonEventCacheExpired   = "cache_expired"
+	DaemonEventUpdateRequired = "update_required"
+	DaemonEventDoctorWarning  = "doctor_warning"
+)
+
+// Event severities used by status clients/tray helpers.
+const (
+	EventSeverityInfo    = "info"
+	EventSeverityWarning = "warning"
+	EventSeverityError   = "error"
+)
+
+// DaemonEvent is a connection or security event published by fencepostd.
+// Seq is a monotonically increasing cursor so IPC clients can poll for events
+// newer than the last cursor they observed.
+type DaemonEvent struct {
+	Seq      uint64    `json:"seq"`
+	Time     time.Time `json:"time"`
+	Type     string    `json:"type"`
+	Severity string    `json:"severity"`
+	Message  string    `json:"message"`
+	Action   string    `json:"action,omitempty"` // suggested CLI/doctor action for notification clicks
+}
+
 // IPCRequest is the single-request JSON message sent over the local IPC
-// socket.
+// socket/pipe. Since is only used by the events command.
 type IPCRequest struct {
 	Command string `json:"command"`
+	Since   uint64 `json:"since,omitempty"`
 }
 
 // IPCResponse is the daemon's reply to an IPCRequest. Error is populated when
 // OK is false.
 type IPCResponse struct {
-	OK      bool          `json:"ok"`
-	Error   string        `json:"error,omitempty"`
-	Message string        `json:"message,omitempty"`
-	Status  *DaemonStatus `json:"status,omitempty"`
+	OK          bool          `json:"ok"`
+	Error       string        `json:"error,omitempty"`
+	Message     string        `json:"message,omitempty"`
+	Status      *DaemonStatus `json:"status,omitempty"`
+	Events      []DaemonEvent `json:"events,omitempty"`
+	EventCursor uint64        `json:"eventCursor,omitempty"`
 }
 
 // DaemonPeer is the CLI-facing summary of a netmap peer.
@@ -59,6 +95,9 @@ type DaemonStatus struct {
 	PeerList                 []DaemonPeer `json:"peerList,omitempty"`
 	Connected                bool         `json:"connected"`
 	Revoked                  bool         `json:"revoked,omitempty"`
+	KeyRejected              bool         `json:"keyRejected,omitempty"`
+	CacheExpired             bool         `json:"cacheExpired,omitempty"`
+	MaxOfflineCacheHours     int          `json:"maxOfflineCacheHours,omitempty"`
 	LastHeartbeat            *time.Time   `json:"lastHeartbeat,omitempty"`
 	LastSync                 *time.Time   `json:"lastSync,omitempty"`
 	LastError                string       `json:"lastError,omitempty"`

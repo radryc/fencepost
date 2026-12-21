@@ -135,15 +135,37 @@ func waitFor(t *testing.T, what string, fn func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-func ipcCall(t *testing.T, sock, command string) *api.IPCResponse {
+func ipcCallReq(t *testing.T, sock string, req api.IPCRequest) *api.IPCResponse {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	resp, err := ipc.Call(ctx, "unix", sock, api.IPCRequest{Command: command})
+	resp, err := ipc.Call(ctx, "unix", sock, req)
 	if err != nil {
-		t.Fatalf("ipc %s: %v", command, err)
+		t.Fatalf("ipc %s: %v", req.Command, err)
 	}
 	return resp
+}
+
+func ipcCall(t *testing.T, sock, command string) *api.IPCResponse {
+	t.Helper()
+	return ipcCallReq(t, sock, api.IPCRequest{Command: command})
+}
+
+func eventTypes(events []api.DaemonEvent) []string {
+	out := make([]string, len(events))
+	for i, ev := range events {
+		out[i] = ev.Type
+	}
+	return out
+}
+
+func hasEvent(events []api.DaemonEvent, typ string) bool {
+	for _, ev := range events {
+		if ev.Type == typ {
+			return true
+		}
+	}
+	return false
 }
 
 func tryIPCStatus(sock string) *api.IPCResponse {
@@ -268,6 +290,24 @@ func TestDaemonSyncDNSAndRevocation(t *testing.T) {
 		t.Fatalf("DNS beta answer: rcode=%v ips=%v", rcode, ips)
 	}
 
+	// Initial connection publishes a connected event for optional UI helpers.
+	evResp := ipcCallReq(t, sock, api.IPCRequest{Command: api.IPCCommandEvents})
+	if !evResp.OK || evResp.EventCursor == 0 || len(evResp.Events) == 0 {
+		t.Fatalf("initial events = %+v", evResp)
+	}
+	if !hasEvent(evResp.Events, api.DaemonEventConnected) {
+		t.Fatalf("initial events missing connected: %v", eventTypes(evResp.Events))
+	}
+	if evResp.Events[0].Severity == "" || evResp.Events[0].Action != "status" {
+		t.Fatalf("connected event fields = %+v", evResp.Events[0])
+	}
+	cursor := evResp.EventCursor
+	// Polling with the cursor returns no duplicates.
+	evAgain := ipcCallReq(t, sock, api.IPCRequest{Command: api.IPCCommandEvents, Since: cursor})
+	if !evAgain.OK || len(evAgain.Events) != 0 || evAgain.EventCursor != cursor {
+		t.Fatalf("events since cursor = %+v", evAgain)
+	}
+
 	// A new node appears; an explicit IPC sync picks it up immediately and
 	// MagicDNS resolves it from the refreshed netmap.
 	gamma := registerExtraNode(t, controlURL, token, "gamma")
@@ -305,9 +345,26 @@ func TestDaemonSyncDNSAndRevocation(t *testing.T) {
 	if revokedResp.OK || revokedResp.Status == nil || !revokedResp.Status.Revoked || revokedResp.Status.Connected {
 		t.Fatalf("revoked status = %+v", revokedResp)
 	}
+	revEvents := ipcCallReq(t, sock, api.IPCRequest{Command: api.IPCCommandEvents, Since: cursor})
+	if !revEvents.OK || !hasEvent(revEvents.Events, api.DaemonEventNodeRevoked) {
+		t.Fatalf("revocation events = %+v (%v)", revEvents, eventTypes(revEvents.Events))
+	}
+	for _, ev := range revEvents.Events {
+		if ev.Type == api.DaemonEventNodeRevoked && (ev.Severity != api.EventSeverityError || ev.Action != "status") {
+			t.Fatalf("revoked event fields = %+v", ev)
+		}
+	}
 	rcode, ips = queryDNS(t, revokedResp.Status.DNSListenAddr, "beta.fp.internal.")
 	if rcode != dnsmessage.RCodeNameError || len(ips) != 0 {
 		t.Fatalf("DNS after revoke: rcode=%v ips=%v", rcode, ips)
+	}
+
+	// Repeated syncs after revocation do not spam duplicate security events.
+	revCursor := revEvents.EventCursor
+	_ = ipcCall(t, sock, api.IPCCommandSync)
+	dup := ipcCallReq(t, sock, api.IPCRequest{Command: api.IPCCommandEvents, Since: revCursor})
+	if len(dup.Events) != 0 {
+		t.Fatalf("duplicate revocation events = %v", eventTypes(dup.Events))
 	}
 
 	if err := stopDaemon(); err != nil {
@@ -448,6 +505,158 @@ func mustQuery(t *testing.T, name string) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+func TestDaemonSecurityAndCacheEvents(t *testing.T) {
+	d, err := New(Options{StateDir: t.TempDir(), Logger: quietLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	d.mu.Lock()
+	d.status.Enrolled = true
+	d.status.TenantID = "acme"
+	d.status.Hostname = "alpha"
+	d.status.IPv4 = "100.120.0.1"
+	d.status.Connected = true
+	d.mu.Unlock()
+
+	keyErr := &api.Error{Status: 401, Code: "invalid_signature", Message: "signature verification failed"}
+	if !d.markControlSecurityError(keyErr, now) {
+		t.Fatal("expected key error to be classified as a security event")
+	}
+	d.markControlSecurityError(keyErr, now.Add(time.Second)) // duplicate must not add another event
+	events, cursor := d.eventsSince(0)
+	if len(events) != 1 || events[0].Type != api.DaemonEventKeyRejected || events[0].Severity != api.EventSeverityError || events[0].Action != "doctor" {
+		t.Fatalf("key rejected events = %+v", events)
+	}
+	if st := d.Status(); !st.KeyRejected || st.Connected || st.Revoked {
+		t.Fatalf("status after key rejection = %+v", st)
+	}
+
+	revErr := &api.Error{Status: 401, Code: "node_not_found", Message: "node is not registered", Revoked: true}
+	if !d.markControlSecurityError(revErr, now.Add(2*time.Second)) {
+		t.Fatal("expected revoked error to be classified as a security event")
+	}
+	d.markControlSecurityError(revErr, now.Add(3*time.Second))
+	events, _ = d.eventsSince(cursor)
+	if len(events) != 1 || events[0].Type != api.DaemonEventNodeRevoked || events[0].Severity != api.EventSeverityError || events[0].Action != "status" {
+		t.Fatalf("revoked events = %+v", events)
+	}
+	if st := d.Status(); !st.Revoked || st.KeyRejected || st.Connected {
+		t.Fatalf("status after revocation = %+v", st)
+	}
+
+	// A successful heartbeat after security recovery emits a new connected event.
+	_, cursor = d.eventsSince(0)
+	d.markHeartbeatSuccess(&api.HeartbeatResponse{NetmapVersion: 1, HeartbeatIntervalSeconds: 120}, now.Add(4*time.Second))
+	events, _ = d.eventsSince(cursor)
+	if len(events) != 1 || events[0].Type != api.DaemonEventConnected {
+		t.Fatalf("recovery events = %+v", events)
+	}
+	if st := d.Status(); !st.Connected || st.Revoked || st.KeyRejected {
+		t.Fatalf("status after recovery = %+v", st)
+	}
+
+	// A later network failure emits a single disconnected event.
+	netErr := errors.New("dial tcp: no route to host")
+	_, cursor = d.eventsSince(0)
+	d.markHeartbeatError(netErr, now.Add(5*time.Second))
+	d.markHeartbeatError(netErr, now.Add(6*time.Second))
+	events, _ = d.eventsSince(cursor)
+	if len(events) != 1 || events[0].Type != api.DaemonEventDisconnected || events[0].Severity != api.EventSeverityWarning {
+		t.Fatalf("disconnect events = %+v", events)
+	}
+}
+
+func TestDaemonCacheExpiredEvent(t *testing.T) {
+	dir := t.TempDir()
+	paths := client.Paths(dir)
+	old := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	cfg := &client.Config{
+		ControlURL: "http://127.0.0.1:1", TenantID: "acme", NetworkID: "default",
+		NodeID: "n1", Hostname: "alpha", IPv4: "100.120.0.1", Enrolled: true,
+		MaxOfflineCacheHours: 1, LastSync: old,
+	}
+	if err := client.SaveConfig(paths.ConfigPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(Options{StateDir: dir, Logger: quietLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.updateCacheExpiry(old.Add(2 * time.Hour))
+	if st := d.Status(); !st.CacheExpired || st.MaxOfflineCacheHours != 1 {
+		t.Fatalf("status after cache expiry = %+v", st)
+	}
+	events, _ := d.eventsSince(0)
+	if len(events) != 1 || events[0].Type != api.DaemonEventCacheExpired || events[0].Severity != api.EventSeverityWarning || events[0].Action != "sync" {
+		t.Fatalf("cache expiry events = %+v", events)
+	}
+	// Repeated checks while still expired do not spam events.
+	d.updateCacheExpiry(old.Add(3 * time.Hour))
+	if events, _ := d.eventsSince(0); len(events) != 1 {
+		t.Fatalf("duplicate cache expiry events = %+v", events)
+	}
+	// A fresh timestamp clears the expired flag without an extra event.
+	d.mu.Lock()
+	d.status.LastSync = timePtr(old.Add(3 * time.Hour))
+	d.mu.Unlock()
+	d.updateCacheExpiry(old.Add(3*time.Hour + time.Minute))
+	if st := d.Status(); st.CacheExpired {
+		t.Fatalf("cacheExpired not cleared: %+v", st)
+	}
+}
+
+func TestDaemonDNSBindFailurePublishesDoctorWarning(t *testing.T) {
+	occupied, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	d, err := New(Options{
+		StateDir:     t.TempDir(),
+		DNSListen:    occupied.LocalAddr().String(),
+		PollInterval: 30 * time.Millisecond,
+		Logger:       quietLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	waitFor(t, "dns bind warning event", func() bool {
+		events, _ := d.eventsSince(0)
+		return hasEvent(events, api.DaemonEventDoctorWarning)
+	})
+	if st := d.Status(); st.DNSRunning {
+		t.Fatalf("DNS reported running despite bind failure: %+v", st)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned: %v", err)
+	}
+}
+
+func TestEventRingBoundedAndCursor(t *testing.T) {
+	d, err := New(Options{StateDir: t.TempDir(), Logger: quietLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	total := maxRecentEvents + 5
+	for i := 0; i < total; i++ {
+		d.recordEvent(base.Add(time.Duration(i)*time.Second), api.DaemonEventDisconnected, api.EventSeverityWarning, "x", "status")
+	}
+	events, cursor := d.eventsSince(0)
+	if cursor != uint64(total) || len(events) != maxRecentEvents || events[0].Seq != 6 || events[len(events)-1].Seq != uint64(total) {
+		t.Fatalf("ring/cursor = cursor %d len %d first %d last %d", cursor, len(events), events[0].Seq, events[len(events)-1].Seq)
+	}
+	tail, cursor2 := d.eventsSince(cursor - 1)
+	if cursor2 != cursor || len(tail) != 1 || tail[0].Seq != cursor {
+		t.Fatalf("tail events = %+v cursor=%d", tail, cursor2)
+	}
 }
 
 func TestNewDefaultsAndInvalidState(t *testing.T) {

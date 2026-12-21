@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -45,10 +46,14 @@ type Daemon struct {
 	log      *slog.Logger
 	now      func() time.Time
 
-	syncMu sync.Mutex
-	mu     sync.RWMutex
-	status api.DaemonStatus
+	syncMu   sync.Mutex
+	mu       sync.RWMutex
+	status   api.DaemonStatus
+	events   []api.DaemonEvent
+	eventSeq uint64
 }
+
+const maxRecentEvents = 64
 
 // New creates a daemon, restoring the cached netmap and status from StateDir
 // when present. It does not start any goroutines or listeners until Run.
@@ -215,6 +220,8 @@ func (d *Daemon) startDNS(ctx context.Context, wg *sync.WaitGroup) {
 	pc, err := net.ListenPacket("udp", d.opts.DNSListen)
 	if err != nil {
 		d.setDNSStatus("", false, err.Error())
+		d.recordEvent(d.now().UTC(), api.DaemonEventDoctorWarning, api.EventSeverityWarning,
+			fmt.Sprintf("MagicDNS disabled: could not bind UDP listener %s: %v", d.opts.DNSListen, err), "doctor")
 		d.log.Warn("magicdns disabled: could not bind UDP listener", "addr", d.opts.DNSListen, "error", err)
 		return
 	}
@@ -223,6 +230,8 @@ func (d *Daemon) startDNS(ctx context.Context, wg *sync.WaitGroup) {
 	dnsErr := ""
 	if tcpErr != nil {
 		dnsErr = "tcp listener: " + tcpErr.Error()
+		d.recordEvent(d.now().UTC(), api.DaemonEventDoctorWarning, api.EventSeverityWarning,
+			fmt.Sprintf("MagicDNS TCP listener unavailable on %s; serving UDP only", actualAddr), "doctor")
 		d.log.Warn("magicdns TCP listener unavailable; serving UDP only", "addr", actualAddr, "error", tcpErr)
 	}
 	d.setDNSStatus(actualAddr, true, dnsErr)
@@ -258,8 +267,47 @@ func (d *Daemon) setDNSStatus(addr string, running bool, errMsg string) {
 	d.mu.Unlock()
 }
 
+// appendEventLocked records an event in the bounded ring buffer. Callers must
+// hold d.mu.
+func (d *Daemon) appendEventLocked(now time.Time, typ, severity, message, action string) {
+	d.eventSeq++
+	ev := api.DaemonEvent{
+		Seq:      d.eventSeq,
+		Time:     now,
+		Type:     typ,
+		Severity: severity,
+		Message:  message,
+		Action:   action,
+	}
+	d.events = append(d.events, ev)
+	if len(d.events) > maxRecentEvents {
+		d.events = append([]api.DaemonEvent(nil), d.events[len(d.events)-maxRecentEvents:]...)
+	}
+}
+
+func (d *Daemon) recordEvent(now time.Time, typ, severity, message, action string) {
+	d.mu.Lock()
+	d.appendEventLocked(now, typ, severity, message, action)
+	d.mu.Unlock()
+}
+
+func (d *Daemon) eventsSince(since uint64) ([]api.DaemonEvent, uint64) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := make([]api.DaemonEvent, 0)
+	for _, ev := range d.events {
+		if ev.Seq > since {
+			out = append(out, ev)
+		}
+	}
+	return out, d.eventSeq
+}
+
 func (d *Daemon) handleIPC(ctx context.Context, req api.IPCRequest) api.IPCResponse {
 	switch req.Command {
+	case api.IPCCommandEvents:
+		events, cursor := d.eventsSince(req.Since)
+		return api.IPCResponse{OK: true, Events: events, EventCursor: cursor}
 	case api.IPCCommandStatus, "version":
 		st := d.Status()
 		return api.IPCResponse{OK: true, Status: &st}
@@ -307,7 +355,7 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 			d.setUnenrolled()
 			return nil
 		}
-		d.setLastError("read config: "+err.Error(), false)
+		d.setLastError("read config: " + err.Error())
 		return err
 	}
 	if cfg == nil || !cfg.Enrolled || cfg.ControlURL == "" || cfg.TenantID == "" || cfg.NodeID == "" {
@@ -315,10 +363,11 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 		return nil
 	}
 	d.applyConfig(cfg)
+	d.updateCacheExpiry(d.now().UTC())
 
 	id, err := keys.Load(d.paths.KeysPath)
 	if err != nil {
-		d.setLastError("load local keys: "+err.Error(), false)
+		d.setLastError("load local keys: " + err.Error())
 		return err
 	}
 	cl := client.New(cfg.ControlURL, id)
@@ -328,7 +377,7 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 	hbCancel()
 	now := d.now().UTC()
 	if err != nil {
-		d.markHeartbeatError(err)
+		d.markHeartbeatError(err, now)
 		return err
 	}
 	d.markHeartbeatSuccess(hb, now)
@@ -354,6 +403,7 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 		d.log.Debug("netmap sync failed", "error", d.formatError(err))
 		return err
 	}
+	d.updateCacheExpiry(d.now().UTC())
 	return nil
 }
 
@@ -362,19 +412,8 @@ func (d *Daemon) syncMap(ctx context.Context, cl *client.Client, cfg *client.Con
 	nm, newETag, err := cl.GetMap(mapCtx, cfg.TenantID, cfg.NodeID, cfg.LastETag)
 	cancel()
 	if err != nil {
-		revoked := false
-		var apiErr *api.Error
-		if errors.As(err, &apiErr) && (apiErr.Revoked || apiErr.Code == "node_not_found") {
-			revoked = true
-		}
-		d.setLastError("netmap sync: "+d.formatError(err), revoked)
-		if revoked {
-			d.resolver.Update(nil)
-			_ = os.Remove(d.paths.CachePath)
-			d.mu.Lock()
-			d.status.Connected = false
-			d.status.Revoked = true
-			d.mu.Unlock()
+		if !d.markControlSecurityError(err, now) {
+			d.setLastError("netmap sync: " + d.formatError(err))
 		}
 		return err
 	}
@@ -384,7 +423,7 @@ func (d *Daemon) syncMap(ctx context.Context, cl *client.Client, cfg *client.Con
 		}
 		cfg.LastSync = now
 		if err := client.SaveConfig(d.paths.ConfigPath, cfg); err != nil {
-			d.setLastError("save config: "+err.Error(), false)
+			d.setLastError("save config: " + err.Error())
 			return err
 		}
 		d.mu.Lock()
@@ -394,11 +433,12 @@ func (d *Daemon) syncMap(ctx context.Context, cl *client.Client, cfg *client.Con
 		d.status.LastSync = timePtr(now)
 		d.status.LastError = ""
 		d.status.Connected = true
+		d.status.CacheExpired = false
 		d.mu.Unlock()
 		return nil
 	}
 	if err := client.SaveCache(d.paths.CachePath, nm); err != nil {
-		d.setLastError("save netmap cache: "+err.Error(), false)
+		d.setLastError("save netmap cache: " + err.Error())
 		return err
 	}
 	if newETag != "" {
@@ -426,7 +466,7 @@ func (d *Daemon) syncMap(ctx context.Context, cl *client.Client, cfg *client.Con
 		cfg.MaxOfflineCacheHours = nm.MaxOfflineCacheHours
 	}
 	if err := client.SaveConfig(d.paths.ConfigPath, cfg); err != nil {
-		d.setLastError("save config: "+err.Error(), false)
+		d.setLastError("save config: " + err.Error())
 		return err
 	}
 	d.resolver.Update(nm)
@@ -437,6 +477,8 @@ func (d *Daemon) syncMap(ctx context.Context, cl *client.Client, cfg *client.Con
 	d.status.LastError = ""
 	d.status.Connected = true
 	d.status.Revoked = false
+	d.status.KeyRejected = false
+	d.status.CacheExpired = false
 	d.mu.Unlock()
 	return nil
 }
@@ -456,6 +498,7 @@ func (d *Daemon) applyConfig(cfg *client.Config) {
 	st.MagicDNSIP = cfg.MagicDNSIP
 	st.ETag = cfg.LastETag
 	st.HeartbeatIntervalSeconds = cfg.HeartbeatIntervalSeconds
+	st.MaxOfflineCacheHours = cfg.MaxOfflineCacheHours
 	if !cfg.LastSync.IsZero() {
 		st.LastSync = timePtr(cfg.LastSync)
 	}
@@ -506,8 +549,12 @@ func (d *Daemon) markHeartbeatSuccess(hb *api.HeartbeatResponse, now time.Time) 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st := &d.status
+	wasConnected := st.Connected
+	wasRevoked := st.Revoked
+	wasKeyRejected := st.KeyRejected
 	st.Connected = true
 	st.Revoked = false
+	st.KeyRejected = false
 	st.LastError = ""
 	st.LastHeartbeat = timePtr(now)
 	st.PendingPunches = len(hb.PendingPunches)
@@ -517,38 +564,108 @@ func (d *Daemon) markHeartbeatSuccess(hb *api.HeartbeatResponse, now time.Time) 
 	if hb.HeartbeatIntervalSeconds > 0 {
 		st.HeartbeatIntervalSeconds = hb.HeartbeatIntervalSeconds
 	}
+	if !wasConnected || wasRevoked || wasKeyRejected {
+		d.appendEventLocked(now, api.DaemonEventConnected, api.EventSeverityInfo,
+			fmt.Sprintf("VPN connected: %s (%s) in tenant %s", st.Hostname, st.IPv4, st.TenantID), "status")
+	}
 }
 
-func (d *Daemon) markHeartbeatError(err error) {
-	revoked := false
+func classifyControlError(err error) (revoked, keyRejected bool) {
 	var apiErr *api.Error
-	if errors.As(err, &apiErr) && (apiErr.Revoked || apiErr.Code == "node_not_found") {
-		revoked = true
+	if !errors.As(err, &apiErr) {
+		return false, false
 	}
-	msg := "heartbeat: " + d.formatError(err)
-	if revoked {
-		msg = "node revoked: " + d.formatError(err)
+	if apiErr.Revoked || apiErr.Code == "node_not_found" || apiErr.Code == "revoked" {
+		return true, false
 	}
-	d.setLastError(msg, revoked)
+	if apiErr.Status == http.StatusUnauthorized {
+		return false, true
+	}
+	return false, false
+}
+
+// markControlSecurityError handles node revocation and key-rejection errors,
+// publishing security events and clearing cached state for revoked nodes.
+func (d *Daemon) markControlSecurityError(err error, now time.Time) bool {
+	revoked, keyRejected := classifyControlError(err)
+	if !revoked && !keyRejected {
+		return false
+	}
 	d.mu.Lock()
-	d.status.Connected = false
+	st := &d.status
+	wasRevoked := st.Revoked
+	wasKeyRejected := st.KeyRejected
+	st.Connected = false
 	if revoked {
-		d.status.Revoked = true
+		st.Revoked = true
+		st.KeyRejected = false
+		st.LastError = "node revoked: " + d.formatError(err)
+		if !wasRevoked {
+			d.appendEventLocked(now, api.DaemonEventNodeRevoked, api.EventSeverityError,
+				"Node was revoked by the control plane; re-enroll to reconnect.", "status")
+		}
+	} else {
+		st.KeyRejected = true
+		st.LastError = "key rejected: " + d.formatError(err)
+		if !wasKeyRejected {
+			d.appendEventLocked(now, api.DaemonEventKeyRejected, api.EventSeverityError,
+				"Control plane rejected this node's key; run `fencepost doctor`.", "doctor")
+		}
 	}
 	d.mu.Unlock()
 	if revoked {
 		d.resolver.Update(nil)
 		_ = os.Remove(d.paths.CachePath)
+		d.mu.Lock()
+		d.status.CacheExpired = false
+		d.mu.Unlock()
 	}
+	return true
 }
 
-func (d *Daemon) setLastError(msg string, revoked bool) {
+func (d *Daemon) markHeartbeatError(err error, now time.Time) {
+	if d.markControlSecurityError(err, now) {
+		return
+	}
 	d.mu.Lock()
-	d.status.LastError = msg
-	if revoked {
-		d.status.Revoked = true
+	wasConnected := d.status.Connected
+	d.status.Connected = false
+	d.status.LastError = "heartbeat: " + d.formatError(err)
+	if wasConnected {
+		d.appendEventLocked(now, api.DaemonEventDisconnected, api.EventSeverityWarning,
+			"Disconnected from control plane: "+d.formatError(err), "status")
 	}
 	d.mu.Unlock()
+}
+
+func (d *Daemon) setLastError(msg string) {
+	d.mu.Lock()
+	d.status.LastError = msg
+	d.mu.Unlock()
+}
+
+// updateCacheExpiry compares the cached netmap age against the network's
+// maxOfflineCacheHours and publishes a single cache_expired warning when it
+// crosses the threshold.
+func (d *Daemon) updateCacheExpiry(now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st := &d.status
+	if !st.Enrolled || st.LastSync == nil || st.MaxOfflineCacheHours <= 0 {
+		if st.CacheExpired {
+			st.CacheExpired = false
+		}
+		return
+	}
+	limit := time.Duration(st.MaxOfflineCacheHours) * time.Hour
+	expired := now.Sub(*st.LastSync) > limit
+	if expired && !st.CacheExpired {
+		st.CacheExpired = true
+		d.appendEventLocked(now, api.DaemonEventCacheExpired, api.EventSeverityWarning,
+			fmt.Sprintf("Offline netmap cache expired (older than %dh); reconnect and run `fencepost sync`", st.MaxOfflineCacheHours), "sync")
+	} else if !expired && st.CacheExpired {
+		st.CacheExpired = false
+	}
 }
 
 func (d *Daemon) setUnenrolled() {
@@ -557,6 +674,9 @@ func (d *Daemon) setUnenrolled() {
 	d.status.Enrolled = false
 	d.status.Connected = false
 	d.status.Revoked = false
+	d.status.KeyRejected = false
+	d.status.CacheExpired = false
+	d.status.MaxOfflineCacheHours = 0
 	d.status.ControlURL = ""
 	d.status.TenantID = ""
 	d.status.NetworkID = ""
