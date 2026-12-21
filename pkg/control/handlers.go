@@ -99,7 +99,9 @@ func (s *Server) handleDeviceStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	ident, err := s.authenticateUser(r)
+	if err != nil {
+		writeError(w, err)
 		return
 	}
 	raw, err := readBody(r, maxBodyBytes)
@@ -131,6 +133,19 @@ func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 		s.writeLogged(w, err)
 		return
 	}
+	allowed := ident.PlatformAdmin
+	if !allowed {
+		for _, cand := range ident.candidates() {
+			if mem, err := s.store.GetMember(r.Context(), tenantID, cand); err == nil && mem != nil {
+				allowed = true
+				break
+			}
+		}
+	}
+	if !allowed {
+		writeError(w, api.ErrForbidden("device_approval_forbidden", "user is not a member of tenant %q", tenantID))
+		return
+	}
 	rec, err := s.store.GetDeviceAuthByUserCode(r.Context(), userCode)
 	if err != nil {
 		s.writeLogged(w, err)
@@ -148,7 +163,7 @@ func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 		d.Status = "approved"
 		d.TenantID = tenantID
 		d.NetworkID = networkID
-		d.ApprovedBy = "platform_admin"
+		d.ApprovedBy = ident.display()
 		return nil
 	})
 	if err != nil {
@@ -526,7 +541,7 @@ func (s *Server) handleDeleteTenant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin, api.RoleMember); !ok {
 		return
 	}
 	t, err := s.store.GetTenant(r.Context(), r.PathValue("tenantID"))
@@ -551,7 +566,7 @@ func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin, api.RoleMember); !ok {
 		return
 	}
 	nodes, err := s.store.ListNodes(r.Context(), r.PathValue("tenantID"), r.URL.Query().Get("networkId"))
@@ -572,7 +587,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	members, err := s.store.ListMembers(r.Context(), r.PathValue("tenantID"))
@@ -587,7 +602,7 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetMember(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	mem, err := s.store.GetMember(r.Context(), r.PathValue("tenantID"), r.PathValue("uid"))
@@ -599,7 +614,7 @@ func (s *Server) handleGetMember(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutMember(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	raw, err := readBody(r, maxBodyBytes)
@@ -646,7 +661,7 @@ func (s *Server) handlePutMember(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	if err := s.store.DeleteMember(r.Context(), r.PathValue("tenantID"), r.PathValue("uid")); err != nil {
@@ -660,8 +675,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	tenantID := r.PathValue("tenantID")
 	nodeID := r.PathValue("nodeID")
 	if r.Header.Get("Authorization") != "" {
-		if !s.adminAuthorized(r) {
-			writeError(w, api.ErrUnauthorized("unauthorized", "invalid platform admin bearer token"))
+		if _, ok := s.requireTenantRole(w, r, tenantID, api.RoleTenantAdmin); !ok {
 			return
 		}
 	} else {
@@ -688,7 +702,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	tenantID := r.PathValue("tenantID")
@@ -767,7 +781,7 @@ func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListInvites(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	invs, err := s.store.ListInvites(r.Context(), r.PathValue("tenantID"))
@@ -782,7 +796,7 @@ func (s *Server) handleListInvites(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	if err := s.store.RevokeInvite(r.Context(), r.PathValue("tenantID"), r.PathValue("inviteID")); err != nil {
@@ -793,7 +807,7 @@ func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateAuthKey(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	tenantID := r.PathValue("tenantID")
@@ -855,7 +869,7 @@ func (s *Server) handleCreateAuthKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListAuthKeys(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	list, err := s.store.ListAuthKeys(r.Context(), r.PathValue("tenantID"))
@@ -870,7 +884,7 @@ func (s *Server) handleListAuthKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeAuthKey(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	if err := s.store.RevokeAuthKey(r.Context(), r.PathValue("tenantID"), r.PathValue("keyID")); err != nil {
@@ -881,7 +895,7 @@ func (s *Server) handleRevokeAuthKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	net, err := s.store.GetNetwork(r.Context(), r.PathValue("tenantID"), r.PathValue("networkID"))
@@ -898,7 +912,7 @@ func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	raw, err := readBody(r, maxPolicyBytes)
@@ -947,7 +961,7 @@ func normalizeDNSName(raw string) (string, error) {
 }
 
 func (s *Server) handleListDNSRecords(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	records, err := s.store.ListDNSRecords(r.Context(), r.PathValue("tenantID"), r.PathValue("networkID"))
@@ -962,7 +976,7 @@ func (s *Server) handleListDNSRecords(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateDNSRecord(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	raw, err := readBody(r, maxBodyBytes)
@@ -1046,7 +1060,7 @@ func (s *Server) handleCreateDNSRecord(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteDNSRecord(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if _, ok := s.requireTenantRole(w, r, r.PathValue("tenantID"), api.RoleTenantAdmin); !ok {
 		return
 	}
 	if err := s.store.DeleteDNSRecord(r.Context(), r.PathValue("tenantID"), r.PathValue("networkID"), r.PathValue("recordID")); err != nil {

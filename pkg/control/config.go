@@ -33,6 +33,9 @@ type Config struct {
 	Store                string
 	SQLitePath           string
 	MonoFSPath           string
+	OIDCIssuer           string
+	OIDCAudience         string
+	PlatformAdmins       []string
 	DefaultMaxEndpoints  int
 	DefaultCIDR          string
 	DefaultMagicDNSIP    string
@@ -78,6 +81,11 @@ func ParseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 	cfg.Store = envOr(getenv, "FENCEPOST_STORE", cfg.Store)
 	cfg.SQLitePath = envOr(getenv, "FENCEPOST_SQLITE_PATH", cfg.SQLitePath)
 	cfg.MonoFSPath = envOr(getenv, "FENCEPOST_MONOFS_PATH", cfg.MonoFSPath)
+	cfg.OIDCIssuer = getenv("FENCEPOST_OIDC_ISSUER")
+	cfg.OIDCAudience = getenv("FENCEPOST_OIDC_AUDIENCE")
+	if v := getenv("FENCEPOST_PLATFORM_ADMINS"); v != "" {
+		cfg.PlatformAdmins = splitList(v)
+	}
 	cfg.DefaultCIDR = envOr(getenv, "FENCEPOST_CIDR", cfg.DefaultCIDR)
 	cfg.DefaultMagicDNSIP = envOr(getenv, "FENCEPOST_MAGIC_DNS_IP", cfg.DefaultMagicDNSIP)
 	cfg.MeshDomain = getenv("FENCEPOST_MESH_DOMAIN")
@@ -112,11 +120,15 @@ func ParseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 		fs.SetOutput(errOut)
 	}
 	stunFlag := strings.Join(cfg.STUNServers, ",")
+	platformAdminsFlag := strings.Join(cfg.PlatformAdmins, ",")
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTPS/HTTP listen address (env FENCEPOST_LISTEN)")
 	fs.StringVar(&cfg.Domain, "domain", cfg.Domain, "public console/control domain, e.g. vpn.example.com (env FENCEPOST_DOMAIN)")
 	fs.StringVar(&cfg.APIURL, "api-url", cfg.APIURL, "public API base URL returned by /.well-known/fencepost (env FENCEPOST_API_URL)")
 	fs.StringVar(&cfg.ConsoleURL, "console-url", cfg.ConsoleURL, "public web console URL returned by /.well-known/fencepost (env FENCEPOST_CONSOLE_URL)")
-	fs.StringVar(&cfg.AuthMode, "auth-mode", cfg.AuthMode, "authentication mode (invite) (env FENCEPOST_AUTH_MODE)")
+	fs.StringVar(&cfg.AuthMode, "auth-mode", cfg.AuthMode, "authentication mode: invite or oidc (env FENCEPOST_AUTH_MODE)")
+	fs.StringVar(&cfg.OIDCIssuer, "oidc-issuer", cfg.OIDCIssuer, "OIDC issuer URL when --auth-mode=oidc (env FENCEPOST_OIDC_ISSUER)")
+	fs.StringVar(&cfg.OIDCAudience, "oidc-audience", cfg.OIDCAudience, "OIDC token audience when --auth-mode=oidc (env FENCEPOST_OIDC_AUDIENCE)")
+	fs.StringVar(&platformAdminsFlag, "platform-admins", platformAdminsFlag, "comma-separated OIDC emails/subjects with platform admin role (env FENCEPOST_PLATFORM_ADMINS)")
 	fs.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "platform admin bearer token (env FENCEPOST_ADMIN_TOKEN)")
 	fs.StringVar(&cfg.Store, "store", cfg.Store, "control-plane store: memory, sqlite, or monofs (env FENCEPOST_STORE)")
 	fs.StringVar(&cfg.SQLitePath, "sqlite-path", cfg.SQLitePath, "SQLite database path when --store=sqlite (env FENCEPOST_SQLITE_PATH)")
@@ -133,6 +145,7 @@ func ParseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 		return cfg, err
 	}
 	cfg.STUNServers = splitList(stunFlag)
+	cfg.PlatformAdmins = splitList(platformAdminsFlag)
 
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
@@ -153,8 +166,19 @@ func (c *Config) Validate() error {
 	if c.AuthMode == "" {
 		c.AuthMode = "invite"
 	}
-	if c.AuthMode != "invite" {
-		return fmt.Errorf("--auth-mode=%q is not implemented in this build (supported: invite)", c.AuthMode)
+	switch c.AuthMode {
+	case "invite":
+	case "oidc":
+		c.OIDCIssuer = strings.TrimRight(strings.TrimSpace(c.OIDCIssuer), "/")
+		c.OIDCAudience = strings.TrimSpace(c.OIDCAudience)
+		if c.OIDCIssuer == "" {
+			return fmt.Errorf("--oidc-issuer is required when --auth-mode=oidc")
+		}
+		if c.OIDCAudience == "" {
+			return fmt.Errorf("--oidc-audience is required when --auth-mode=oidc")
+		}
+	default:
+		return fmt.Errorf("--auth-mode=%q is not implemented in this build (supported: invite, oidc)", c.AuthMode)
 	}
 	c.Store = strings.ToLower(strings.TrimSpace(c.Store))
 	if c.Store == "" {

@@ -41,6 +41,4 @@
    fencepost invite create acme --max-uses 1 --control-url https://api.$DOMAIN
    ```
 
-Note: the Firestore backend, OIDC/Firebase browser login, and scale-to-zero
-stateless storage are still trackable milestones; the current binary supports
-`memory` and `sqlite` stores and the static invite-auth flow.
+Note: `--auth-mode=oidc` verifies OIDC bearer tokens for platform admins and tenant roles, and `--auth-mode=invite` with the admin token covers self-hosted deployments. The Firestore store backend and Firebase SDK browser popup login in the Web Console are still pending milestones; the current binary supports `memory`, `sqlite`, and `monofs` stores.

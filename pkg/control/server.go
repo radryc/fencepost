@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
 
 	"github.com/radryc/fencepost/pkg/api"
 	"github.com/radryc/fencepost/pkg/auth"
@@ -32,17 +35,38 @@ type Server struct {
 	now     func() time.Time
 	punchMu sync.Mutex
 	punch   map[string][]time.Time
+
+	oidcVerifier    *oidc.IDTokenVerifier
+	oidcProviderErr error
+	platformAdmins  map[string]bool
 }
 
 // NewServer wires all control-plane routes onto st.
 func NewServer(cfg Config, st store.Store) *Server {
 	s := &Server{
-		cfg:    cfg,
-		store:  st,
-		mux:    http.NewServeMux(),
-		logger: slog.Default(),
-		now:    func() time.Time { return time.Now().UTC() },
-		punch:  make(map[string][]time.Time),
+		cfg:            cfg,
+		store:          st,
+		mux:            http.NewServeMux(),
+		logger:         slog.Default(),
+		now:            func() time.Time { return time.Now().UTC() },
+		punch:          make(map[string][]time.Time),
+		platformAdmins: make(map[string]bool),
+	}
+	for _, admin := range cfg.PlatformAdmins {
+		admin = strings.ToLower(strings.TrimSpace(admin))
+		if admin != "" {
+			s.platformAdmins[admin] = true
+		}
+	}
+	if cfg.AuthMode == "oidc" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		provider, err := oidc.NewProvider(ctx, cfg.OIDCIssuer)
+		cancel()
+		if err != nil {
+			s.oidcProviderErr = err
+		} else {
+			s.oidcVerifier = provider.Verifier(&oidc.Config{ClientID: cfg.OIDCAudience})
+		}
 	}
 	s.routes()
 	return s
@@ -197,29 +221,149 @@ func (s *Server) requestBaseURL(r *http.Request) string {
 	return proto + "://" + host
 }
 
-func (s *Server) adminAuthorized(r *http.Request) bool {
-	if s.cfg.AdminToken == "" {
-		return false
+type authIdentity struct {
+	Subject           string
+	Email             string
+	PreferredUsername string
+	PlatformAdmin     bool
+}
+
+func (a *authIdentity) candidates() []string {
+	if a == nil {
+		return nil
 	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, v := range []string{a.Email, a.PreferredUsername, strings.ToLower(a.Subject)} {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (a *authIdentity) display() string {
+	if a == nil {
+		return ""
+	}
+	if a.Email != "" {
+		return a.Email
+	}
+	if a.PreferredUsername != "" {
+		return a.PreferredUsername
+	}
+	return a.Subject
+}
+
+func (s *Server) authenticateUser(r *http.Request) (*authIdentity, error) {
 	h := r.Header.Get("Authorization")
 	const prefix = "Bearer "
 	if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
-		return false
+		return nil, api.ErrUnauthorized("unauthorized", "a valid admin or OIDC bearer token is required")
 	}
 	tok := strings.TrimSpace(h[len(prefix):])
-	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AdminToken)) == 1
+	if tok == "" {
+		return nil, api.ErrUnauthorized("unauthorized", "bearer token is empty")
+	}
+	if s.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AdminToken)) == 1 {
+		return &authIdentity{Subject: "platform_admin", Email: "platform_admin", PlatformAdmin: true}, nil
+	}
+	if s.cfg.AuthMode == "oidc" {
+		if s.oidcVerifier == nil {
+			if s.oidcProviderErr != nil {
+				return nil, api.NewError(http.StatusServiceUnavailable, "oidc_unavailable", "OIDC provider initialization failed: %v", s.oidcProviderErr)
+			}
+			return nil, api.ErrUnauthorized("invalid_token", "OIDC verifier is not configured")
+		}
+		idToken, err := s.oidcVerifier.Verify(r.Context(), tok)
+		if err != nil {
+			return nil, api.ErrUnauthorized("invalid_token", "OIDC token verification failed: %v", err)
+		}
+		var claims struct {
+			Email             string `json:"email"`
+			PreferredUsername string `json:"preferred_username"`
+		}
+		if err := idToken.Claims(&claims); err != nil {
+			return nil, api.ErrUnauthorized("invalid_token", "could not decode OIDC claims")
+		}
+		ident := &authIdentity{
+			Subject:           strings.TrimSpace(idToken.Subject),
+			Email:             strings.ToLower(strings.TrimSpace(claims.Email)),
+			PreferredUsername: strings.ToLower(strings.TrimSpace(claims.PreferredUsername)),
+		}
+		for _, cand := range ident.candidates() {
+			if s.platformAdmins[cand] {
+				ident.PlatformAdmin = true
+				break
+			}
+		}
+		return ident, nil
+	}
+	return nil, api.ErrUnauthorized("unauthorized", "a valid platform admin bearer token is required")
 }
 
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
-	if s.cfg.AdminToken == "" {
+	if s.cfg.AdminToken == "" && s.cfg.AuthMode != "oidc" {
 		writeError(w, api.ErrForbidden("admin_api_disabled", "admin API is disabled; set --admin-token or FENCEPOST_ADMIN_TOKEN at startup"))
 		return false
 	}
-	if !s.adminAuthorized(r) {
-		writeError(w, api.ErrUnauthorized("unauthorized", "a valid platform admin bearer token is required"))
+	ident, err := s.authenticateUser(r)
+	if err != nil {
+		writeError(w, err)
+		return false
+	}
+	if !ident.PlatformAdmin {
+		writeError(w, api.ErrForbidden("admin_required", "platform admin role is required"))
 		return false
 	}
 	return true
+}
+
+// requireTenantRole authorizes platform admins plus OIDC users who hold one
+// of the requested roles in the tenant. tenant_admin satisfies member-level
+// access.
+func (s *Server) requireTenantRole(w http.ResponseWriter, r *http.Request, tenantID string, roles ...string) (*authIdentity, bool) {
+	ident, err := s.authenticateUser(r)
+	if err != nil {
+		writeError(w, err)
+		return nil, false
+	}
+	if ident.PlatformAdmin {
+		return ident, true
+	}
+	if s.cfg.AuthMode != "oidc" {
+		writeError(w, api.ErrForbidden("tenant_role_required", "tenant role is required"))
+		return nil, false
+	}
+	allowed := make(map[string]bool, len(roles))
+	for _, role := range roles {
+		allowed[role] = true
+	}
+	var found *api.Member
+	for _, cand := range ident.candidates() {
+		mem, err := s.store.GetMember(r.Context(), tenantID, cand)
+		if err == nil && mem != nil {
+			found = mem
+			break
+		}
+	}
+	if found == nil {
+		writeError(w, api.ErrForbidden("tenant_role_required", "user is not a member of tenant %q", tenantID))
+		return nil, false
+	}
+	ok := allowed[found.Role] || (found.Role == api.RoleTenantAdmin && allowed[api.RoleMember])
+	if !ok {
+		writeError(w, api.ErrForbidden("tenant_role_required", "tenant role %q is not permitted for this operation", found.Role))
+		return nil, false
+	}
+	return ident, true
+}
+
+func (s *Server) adminAuthorized(r *http.Request) bool {
+	ident, err := s.authenticateUser(r)
+	return err == nil && ident.PlatformAdmin
 }
 
 // authenticateNode verifies the canonical Ed25519 MachineKey request

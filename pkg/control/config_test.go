@@ -62,6 +62,19 @@ func TestParseConfigValidationAndHelp(t *testing.T) {
 	if _, err := ParseConfig([]string{"--auth-mode", "firebase"}, envMap(nil), &errBuf); err == nil || !strings.Contains(err.Error(), "not implemented") {
 		t.Fatalf("firebase auth-mode error = %v, want not implemented", err)
 	}
+	if _, err := ParseConfig([]string{"--auth-mode", "oidc"}, envMap(nil), &errBuf); err == nil {
+		t.Fatal("expected oidc without issuer/audience to fail validation")
+	}
+	oidcCfg, err := ParseConfig([]string{
+		"--auth-mode", "oidc", "--oidc-issuer", "https://issuer.example.test", "--oidc-audience", "fencepost",
+		"--platform-admins", "admin@example.com, ops@example.com",
+	}, envMap(nil), &errBuf)
+	if err != nil {
+		t.Fatalf("oidc config: %v", err)
+	}
+	if oidcCfg.AuthMode != "oidc" || oidcCfg.OIDCIssuer != "https://issuer.example.test" || len(oidcCfg.PlatformAdmins) != 2 {
+		t.Fatalf("oidc config = %+v", oidcCfg)
+	}
 	if _, err := ParseConfig([]string{"--store", "firestore"}, envMap(nil), &errBuf); err == nil || !strings.Contains(err.Error(), "not implemented") {
 		t.Fatalf("firestore store error = %v, want not implemented", err)
 	}

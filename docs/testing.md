@@ -30,7 +30,7 @@ go test -v ./pkg/policy ./pkg/filter ./pkg/tun ./pkg/ipc
 | `pkg/ipam` | IPv4 allocation, reserved MagicDNS IP skipping, pool exhaustion. |
 | `pkg/keys` | Key generation, persistence permissions, stable node ID derivation. |
 | `pkg/store` | Same conformance suite against in-memory, SQLite, and MonoFS backends: quotas, concurrent race at cap, re-registration without double counting, ephemeral reaping (including persistence when quota rejects), revocation/key epoch, heartbeat punch popping, restart persistence, nonce replay, policy/DNS record versions, members, and device-auth records. |
-| `pkg/control` | Full HTTP lifecycle: health/well-known, tenant quotas, invites, auth keys, register, signed map/ETag/304, heartbeat, endpoints, punch delivery, policy validation, custom DNS records, revocation, suspended tenants, replay rejection. |
+| `pkg/control` | Full HTTP lifecycle: health/well-known, tenant quotas, invites, auth keys, register, signed map/ETag/304, heartbeat, endpoints, punch delivery, policy validation, custom DNS records, revocation, suspended tenants, replay rejection, members/roles, device login flow, OIDC bearer verification + tenant role authorization. |
 | `pkg/client` | Invite link/token parsing, config/cache round-trip and permissions, invite validation. |
 | `pkg/magicdns` | A/AAAA/PTR/custom records, NXDOMAIN/NODATA, cache replacement, TTL, UDP and TCP serving. |
 | `pkg/ipc` | Unix socket permissions, stale socket cleanup, malformed requests, panic recovery, client calls. |
