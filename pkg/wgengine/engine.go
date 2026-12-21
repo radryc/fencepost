@@ -37,17 +37,21 @@ type Engine struct {
 	cfg    EngineConfig
 	logger *slog.Logger
 
-	mu          sync.Mutex
-	started     bool
-	closed      bool
-	managedTun  bool // true when Engine created the TUN and should configure OS networking
-	dev         *device.Device
-	tunDev      wgtun.Device
-	iface       string
-	peers       map[string]string // nodeID -> peer NodeKey as UAPI hex
-	planKey     string
-	routePlan   tunpkg.RoutePlan
-	osConfigErr string
+	mu           sync.Mutex
+	started      bool
+	closed       bool
+	managedTun   bool // true when Engine created the TUN and should configure OS networking
+	dev          *device.Device
+	tunDev       wgtun.Device
+	iface        string
+	peers        map[string]string // nodeID -> peer NodeKey as UAPI hex
+	planKey      string
+	routePlan    tunpkg.RoutePlan
+	osConfigErr  string
+	dnsPlan      tunpkg.DNSPlan
+	dnsPlanKey   string
+	dnsHandle    *tunpkg.DNSHandle
+	dnsConfigErr string
 }
 
 // NewEngine validates cfg and constructs an Engine. Call Start to create the
@@ -160,7 +164,15 @@ func (e *Engine) Close() error {
 	e.planKey = ""
 	e.routePlan = tunpkg.RoutePlan{}
 	e.osConfigErr = ""
+	dnsHandle := e.dnsHandle
+	e.dnsHandle = nil
+	e.dnsPlan = tunpkg.DNSPlan{}
+	e.dnsPlanKey = ""
+	e.dnsConfigErr = ""
 	e.mu.Unlock()
+	if dnsHandle != nil {
+		_ = dnsHandle.Revert()
+	}
 	if dev != nil {
 		dev.Close()
 	}
@@ -218,6 +230,7 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	e.peers = newPeers
 	e.mu.Unlock()
 	e.reconcileOS(nm)
+	e.reconcileDNS(nm)
 	return nil
 }
 
@@ -328,6 +341,89 @@ func (e *Engine) OSConfigError() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.osConfigErr
+}
+
+// reconcileDNS applies or reverts split-DNS configuration for the mesh
+// interface. Only engines that own their TUN device perform OS resolver
+// configuration.
+func (e *Engine) reconcileDNS(nm *api.Netmap) {
+	e.mu.Lock()
+	managed := e.managedTun
+	iface := e.iface
+	e.mu.Unlock()
+	if !managed || iface == "" || nm == nil || nm.MagicDNSIP == "" {
+		return
+	}
+	ip, err := netip.ParseAddr(nm.MagicDNSIP)
+	if err != nil || (!ip.Is4() && !ip.Is6()) {
+		e.setDNSConfigErr(fmt.Errorf("invalid MagicDNS IP %q", nm.MagicDNSIP))
+		return
+	}
+	plan, err := tunpkg.PlanDNS(tunpkg.DNSConfig{
+		InterfaceName:    iface,
+		DNSAddresses:     []netip.Addr{ip},
+		NetworkDomain:    nm.Network.Domain,
+		PublicMeshDomain: nm.Network.PublicMeshDomain,
+	})
+	if err != nil {
+		e.setDNSConfigErr(err)
+		return
+	}
+	key := plan.Key()
+	e.mu.Lock()
+	if e.dnsPlanKey == key && e.dnsConfigErr == "" {
+		e.mu.Unlock()
+		return
+	}
+	old := e.dnsHandle
+	e.dnsHandle = nil
+	e.mu.Unlock()
+	if old != nil {
+		_ = old.Revert()
+	}
+	handle, err := tunpkg.ApplyDNS(plan)
+	if err != nil {
+		e.setDNSConfigErr(err)
+		e.logger.Debug("split-DNS configuration failed", "error", err)
+		return
+	}
+	e.mu.Lock()
+	e.dnsPlan = plan
+	e.dnsPlanKey = key
+	e.dnsHandle = handle
+	e.dnsConfigErr = ""
+	e.mu.Unlock()
+}
+
+func (e *Engine) setDNSConfigErr(err error) {
+	e.mu.Lock()
+	if err != nil {
+		e.dnsConfigErr = err.Error()
+	}
+	e.mu.Unlock()
+}
+
+// SplitDNSDomains returns the applied split-DNS domain rules. Routing-only
+// domains are prefixed with "~".
+func (e *Engine) SplitDNSDomains() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, len(e.dnsPlan.Domains))
+	for i, d := range e.dnsPlan.Domains {
+		if d.RoutingOnly {
+			out[i] = "~" + d.Domain
+		} else {
+			out[i] = d.Domain
+		}
+	}
+	return out
+}
+
+// DNSConfigError returns the last split-DNS configuration error, if any.
+func (e *Engine) DNSConfigError() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.dnsConfigErr
 }
 
 // SetPeerEndpoint updates one peer's WireGuard endpoint, for example after a

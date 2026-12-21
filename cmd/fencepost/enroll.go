@@ -817,6 +817,11 @@ func cmdDoctor(args []string) error {
 		} else {
 			add("WARN", "Data plane", "disabled or not started: "+daemonStatus.DataPlane, "ensure fencepostd is enrolled and starts with --tun fp0 (not --tun off)")
 		}
+		if daemonStatus.DNSConfigError != "" {
+			add("FAIL", "Split DNS", daemonStatus.DNSConfigError, "ensure systemd-resolved or resolvconf is available and fencepostd has permission to update it")
+		} else if len(daemonStatus.DNSDomains) > 0 {
+			add("PASS", "Split DNS", fmt.Sprintf("%s via %s", strings.Join(daemonStatus.DNSDomains, ", "), daemonStatus.MagicDNSIP), "")
+		}
 		if daemonStatus.DNSRunning {
 			add("PASS", "MagicDNS", fmt.Sprintf("listening on %s", daemonStatus.DNSListenAddr), "")
 		} else if daemonStatus.DNSLastError != "" {

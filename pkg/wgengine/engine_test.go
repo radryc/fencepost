@@ -256,6 +256,34 @@ func TestEngineOSConfigErrorSurfaced(t *testing.T) {
 	}
 }
 
+func TestEngineDNSConfigErrorSurfaced(t *testing.T) {
+	id := newKeyIdentity(t)
+	sock := startSock(t, "node-dns", id)
+	tunDev := newFakeTUN("fp0", 1280)
+	eng, err := NewEngine(EngineConfig{NodeID: "node-dns", NodeKey: id.NodeKey(), Magic: sock, Tun: tunDev, Logger: quietLog()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	eng.managedTun = true
+	eng.iface = "fp-missing-test0"
+	eng.mu.Unlock()
+	eng.reconcileDNS(&api.Netmap{
+		Network:    api.NetworkInfo{CIDR: "100.120.0.0/13", Domain: "fp.internal"},
+		MagicDNSIP: "100.120.0.53",
+	})
+	if eng.DNSConfigError() == "" {
+		t.Fatal("expected DNSConfigError after split-DNS apply failure")
+	}
+	if len(eng.SplitDNSDomains()) != 0 {
+		t.Fatalf("failed plan should not be recorded: %v", eng.SplitDNSDomains())
+	}
+}
+
 func TestEngineRequiresStartedMagicSock(t *testing.T) {
 	id := newKeyIdentity(t)
 	m, err := New(Config{NodeID: "node", DiscoKey: id.DiscoKey(), ListenAddr: "127.0.0.1:0", Logger: quietLog()})

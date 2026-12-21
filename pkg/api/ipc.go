@@ -124,5 +124,7 @@ type DaemonStatus struct {
 	DNSListenAddr            string       `json:"dnsListenAddr,omitempty"`
 	DNSRunning               bool         `json:"dnsRunning"`
 	DNSLastError             string       `json:"dnsLastError,omitempty"`
+	DNSDomains               []string     `json:"dnsDomains,omitempty"`
+	DNSConfigError           string       `json:"dnsConfigError,omitempty"`
 	DataPlane                string       `json:"dataPlane"`
 }

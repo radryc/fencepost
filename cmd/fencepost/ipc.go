@@ -97,6 +97,12 @@ func printDaemonStatus(st *api.DaemonStatus, asJSON bool) {
 	} else {
 		fmt.Printf("  Data plane:     %s\n", st.DataPlane)
 	}
+	if len(st.DNSDomains) > 0 {
+		fmt.Printf("  Split DNS:      %s via %s\n", strings.Join(st.DNSDomains, ", "), dns)
+	}
+	if st.DNSConfigError != "" {
+		fmt.Printf("  Split DNS warn: %s\n", st.DNSConfigError)
+	}
 	if len(st.Routes) > 0 {
 		fmt.Printf("  Routes:         %s\n", strings.Join(st.Routes, ", "))
 	}
