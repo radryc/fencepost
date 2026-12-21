@@ -1,0 +1,6 @@
+dist/
+fencepost
+fencepostd
+fencepost-control
+fencepost-tray
+*.exe

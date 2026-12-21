@@ -43,6 +43,7 @@ go test -v ./pkg/policy ./pkg/filter ./pkg/tun ./pkg/ipc
 | `pkg/tun` | TUN route planning, mesh CIDR routes vs per-peer split routes on uplink overlap, DNS plan/search vs routing-only domains, resolvconf fallback/seams, direct resolv.conf backup/restore, invalid interface errors. |
 | `pkg/pqc` | Ephemeral ML-KEM-768 two-phase PSK exchange (`propose`/`ack`/`commit`), deterministic initiator selection, HKDF-SHA3-256 derivation with epoch/previous-PSK binding, key confirmation, idempotent retransmission, tamper rejection and safe fallback to previous PSK, chunking/reassembly and live transport orchestration. |
 | `pkg/telemetry` | OTLP/HTTP JSON metrics export for daemon health, peer paths/RTT, heartbeat/sync ages, DNS/data-plane state. |
+| `pkg/tray` | Optional per-user notification helper event cursor/polling, event title/action formatting, desktop notifier selection with headless console fallback. |
 
 ## 2. Fast local end-to-end test (no root required)
 
@@ -291,7 +292,15 @@ curl -fsS -X PATCH -H "Authorization: Bearer $FENCEPOST_ADMIN_TOKEN" \
 
 Quota rejection shape is verified by automated tests (`tenant_endpoint_quota_exceeded` with `tenantId`, `used`, `limit`, message). Replay protection, ETag/304, cross-tenant isolation, and revocation/key epoch are also automated.
 
-## 7. Fuzzing/race/stress checks
+## 7. Cross-platform builds
+
+```bash
+./scripts/build-all.sh
+```
+
+Produces Linux (`amd64`, `arm64`), Windows (`amd64`, `arm64`), and macOS (`amd64`, `arm64`) archives in `dist/` containing `fencepost`, `fencepostd`, `fencepost-control`, and the optional `fencepost-tray` helper, plus `SHA256SUMS`. Override `FENCEPOST_VERSION`, `FENCEPOST_COMMIT`, `FENCEPOST_DATE`, or `FENCEPOST_DIST_DIR` as needed.
+
+## 8. Fuzzing/race/stress checks
 
 ```bash
 # Race detector across all packages
@@ -305,7 +314,7 @@ go test -race -count=10 ./pkg/daemon -run 'TestDaemonMesh|TestDaemonTwoPhase'
 go test -race -count=10 ./pkg/wgengine -run TestEngineWireGuard
 ```
 
-## 8. Known test limitations
+## 9. Known test limitations
 
 - Windows service wrapper, named-pipe IPC transport, and Wintun creation are cross-compiled in CI/build checks, but Windows runtime behavior (NRPT split-DNS, Windows route configuration, service installation, firewall) is not yet tested end-to-end.
 - Real systemd-resolved D-Bus calls cannot be exercised without a running system bus; the `resolvconf` fallback is covered by tests and the D-Bus path should be validated on a systemd host as in section 4.
