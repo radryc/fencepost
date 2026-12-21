@@ -287,7 +287,7 @@ go test -race -count=10 ./pkg/wgengine -run TestEngineWireGuard
 
 ## 8. Known test limitations
 
-- Windows service, named-pipe IPC, Wintun, and NRPT split-DNS are not implemented yet; Windows client validation is still pending.
+- Windows service wrapper, named-pipe IPC transport, and Wintun creation are cross-compiled in CI/build checks, but Windows runtime behavior (NRPT split-DNS, Windows route configuration, service installation, firewall) is not yet tested end-to-end.
 - Real systemd-resolved D-Bus calls cannot be exercised without a running system bus; the `resolvconf` fallback is covered by tests and the D-Bus path should be validated on a systemd host as in section 4.
 - Direct managed `/etc/resolv.conf` fallback is unit-tested with temporary files (atomic backup/restore and symlink refusal); exercise it end-to-end only on a disposable host/namespace because it rewrites the resolver config while active.
 - Real TUN tests require root/CAP_NET_ADMIN and are not part of the unprivileged unit suite; the WireGuard data path is covered in userspace by `TestEngineWireGuardDataPlaneOverMagicSock`, and the TUN/route/DNS integration can be exercised in an unprivileged user+network namespace as shown in section 4.

@@ -290,11 +290,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	errCh := make(chan error, 1)
 
 	if d.opts.SocketPath != "" {
-		ln, err := ipc.ListenUnix(d.opts.SocketPath, 0o660)
+		ln, err := ipc.Listen(d.opts.SocketPath, 0o660)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = os.Remove(d.opts.SocketPath) }()
+		if d.opts.SocketPath != ipc.DefaultNamedPipe {
+			defer func() { _ = os.Remove(d.opts.SocketPath) }()
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

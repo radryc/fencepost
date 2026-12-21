@@ -149,6 +149,14 @@ func main() {
 		"dataPlane", daemon.DataPlaneInactive,
 	)
 
+	if handled, err := runServiceIfNeeded(logger, d); handled {
+		if err != nil {
+			logger.Error("fencepostd service exited with error", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if err := d.Run(ctx); err != nil {
