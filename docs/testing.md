@@ -126,6 +126,24 @@ kill $(cat /tmp/fp-test-daemon.pid) $(cat /tmp/fp-test-control.pid) 2>/dev/null 
 rm -rf /tmp/fp-test /tmp/fp-test-*.pid
 ```
 
+### Browser-assisted device login flow
+
+With the control plane running and a tenant created:
+
+```bash
+# Terminal 1: starts login and prints a verification URL + approval code
+/tmp/fencepost login --state-dir /tmp/fp-login-state \
+  --control-url http://127.0.0.1:41899 --hostname browser-node
+
+# Terminal 2: approve the code from Terminal 1 (or open the URL in the Web Console)
+/tmp/fencepost device approve <CODE> --tenant acme --control-url http://127.0.0.1:41899
+```
+
+Expected: the login terminal polls with MachineKey-signed requests, receives a
+single-use enrollment grant, registers the node, saves config/keys, and pulls
+the netmap. Reusing the grant or polling after issuance fails with
+`device_grant_used`.
+
 ## 3. Two-daemon mesh + endpoint/punch test
 
 Run two daemons (one per enrolled state directory) on loopback UDP ports. Keep each state dir isolated and give each daemon its own IPC socket:

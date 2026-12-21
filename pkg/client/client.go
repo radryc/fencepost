@@ -93,8 +93,36 @@ func Discover(ctx context.Context, input string, hc *http.Client) (*api.WellKnow
 	return &wk, apiBase, nil
 }
 
-// Register enrolls or refreshes a node. Enrollment uses an invite token or
-// auth key in the request body rather than a signature.
+// StartDeviceAuth begins a browser-assisted device login for this node's
+// MachineKey.
+func (c *Client) StartDeviceAuth(ctx context.Context, machineKey string) (*api.DeviceAuthStartResponse, error) {
+	body, err := json.Marshal(api.DeviceAuthStartRequest{MachineKey: machineKey})
+	if err != nil {
+		return nil, err
+	}
+	var out api.DeviceAuthStartResponse
+	if _, _, err := c.do(ctx, http.MethodPost, "/v1/auth/device/start", "", body, false, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PollDeviceAuth polls the device login status using the node's MachineKey
+// signature. Once approved, EnrollmentToken can be passed to Register.
+func (c *Client) PollDeviceAuth(ctx context.Context, deviceCode string) (*api.DeviceAuthPollResponse, error) {
+	body, err := json.Marshal(api.DeviceAuthPollRequest{DeviceCode: deviceCode})
+	if err != nil {
+		return nil, err
+	}
+	var out api.DeviceAuthPollResponse
+	if _, _, err := c.do(ctx, http.MethodPost, "/v1/auth/device/poll", "", body, true, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Register enrolls or refreshes a node. Enrollment uses an invite token,
+// auth key, or device-login enrollment grant in the request body.
 func (c *Client) Register(ctx context.Context, req *api.RegisterRequest) (*api.RegisterResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {

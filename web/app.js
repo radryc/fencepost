@@ -11,6 +11,7 @@
     tab: "overview",
     data: {},
     message: null,
+    pendingCode: "",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -88,9 +89,36 @@
   }
 
   function showLoginIfNeeded() {
-    $("login-view").classList.toggle("hidden", isConnected());
-    $("app-view").classList.toggle("hidden", !isConnected());
+    $("login-view").classList.toggle("hidden", isConnected() || Boolean(state.pendingCode));
+    $("app-view").classList.toggle("hidden", !isConnected() || (Boolean(state.pendingCode) && !state.tenants.length));
+    $("approval-view").classList.toggle("hidden", !state.pendingCode);
+    if (state.pendingCode) {
+      $("approval-code").textContent = state.pendingCode;
+    }
     $("admin-token").value = state.token;
+  }
+
+  async function approvePendingDevice() {
+    const code = state.pendingCode;
+    const tenantId = $("approval-tenant").value.trim();
+    const networkId = $("approval-network").value.trim();
+    if (!code) return;
+    if (!isConnected()) { flash("Enter and connect with the admin token first", "error"); return; }
+    if (!tenantId) { flash("Tenant slug is required", "error"); return; }
+    try {
+      const approved = await api("POST", "/v1/auth/device/approve", {
+        userCode: code, tenantId, networkId: networkId || undefined,
+      });
+      $("approval-result").textContent = "Device approved for " + approved.tenantId + " / " + approved.networkId + ". You can close this page.";
+      state.pendingCode = "";
+      flash("Device login approved", "ok");
+      await refreshTenants();
+      if (state.tenant) await loadTenantData();
+      render();
+    } catch (err) {
+      $("approval-result").textContent = "Error: " + err.message;
+      flash(err.message, "error");
+    }
   }
 
   async function refreshTenants() {
@@ -471,6 +499,7 @@
   function wire() {
     $("save-token").addEventListener("click", connect);
     $("admin-token").addEventListener("keydown", (ev) => { if (ev.key === "Enter") connect(); });
+    $("approve-device").addEventListener("click", approvePendingDevice);
     $("disconnect").addEventListener("click", () => {
       state.token = "";
       sessionStorage.removeItem("fencepost_admin_token");
@@ -485,6 +514,11 @@
   async function boot() {
     wire();
     await loadConfig();
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("code")) {
+      state.pendingCode = params.get("code").trim().toUpperCase();
+      $("approval-code").textContent = state.pendingCode;
+    }
     render();
     if (state.token) {
       try {

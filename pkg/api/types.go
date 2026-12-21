@@ -222,6 +222,7 @@ type RegisterRequest struct {
 	Endpoints       []string `json:"endpoints,omitempty"`
 	InviteToken     string   `json:"inviteToken,omitempty"`
 	AuthKey         string   `json:"authKey,omitempty"`
+	EnrollmentGrant string   `json:"enrollmentGrant,omitempty"`
 }
 
 // RegisterResponse is returned after successful enrollment.
@@ -420,6 +421,59 @@ type PolicyResponse struct {
 	PolicyVersion uint64          `json:"policyVersion"`
 	NetmapVersion uint64          `json:"netmapVersion"`
 	KeyEpoch      uint64          `json:"keyEpoch"`
+}
+
+// DeviceAuth records a browser-assisted device login flow.
+type DeviceAuth struct {
+	DeviceCodeHash string    `json:"-"`
+	UserCode       string    `json:"userCode"`
+	MachineKey     string    `json:"machineKey"`
+	Status         string    `json:"status"` // pending | approved | expired | consumed
+	TenantID       string    `json:"tenantId,omitempty"`
+	NetworkID      string    `json:"networkId,omitempty"`
+	ApprovedBy     string    `json:"approvedBy,omitempty"`
+	GrantIssued    bool      `json:"grantIssued,omitempty"`
+	ExpiresAt      time.Time `json:"expiresAt"`
+	CreatedAt      time.Time `json:"createdAt"`
+}
+
+// DeviceAuthStartRequest starts a device login. MachineKey is the node's
+// Ed25519 public key used to authenticate poll requests until enrollment.
+type DeviceAuthStartRequest struct {
+	MachineKey string `json:"machineKey"`
+}
+
+// DeviceAuthStartResponse is returned by /v1/auth/device/start.
+type DeviceAuthStartResponse struct {
+	DeviceCode       string `json:"deviceCode"`
+	UserCode         string `json:"userCode"`
+	VerificationURL  string `json:"verificationUrl"`
+	ExpiresInSeconds int    `json:"expiresInSeconds"`
+	IntervalSeconds  int    `json:"intervalSeconds"`
+}
+
+// DeviceAuthApproveRequest approves a pending device login from the console
+// or an administrator.
+type DeviceAuthApproveRequest struct {
+	UserCode  string `json:"userCode"`
+	TenantID  string `json:"tenantId"`
+	NetworkID string `json:"networkId,omitempty"`
+}
+
+// DeviceAuthPollRequest polls a pending device login using MachineKey-signed
+// headers.
+type DeviceAuthPollRequest struct {
+	DeviceCode string `json:"deviceCode"`
+}
+
+// DeviceAuthPollResponse reports login approval and returns a short-lived
+// single-use enrollment grant token once approved.
+type DeviceAuthPollResponse struct {
+	Status           string `json:"status"`
+	EnrollmentToken  string `json:"enrollmentToken,omitempty"`
+	TenantID         string `json:"tenantId,omitempty"`
+	NetworkID        string `json:"networkId,omitempty"`
+	ExpiresInSeconds int    `json:"expiresInSeconds,omitempty"`
 }
 
 // CreateDNSRecordRequest adds a custom MagicDNS override. Exactly one of

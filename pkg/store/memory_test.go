@@ -90,6 +90,48 @@ func mustReusableKey(t *testing.T, st Store, tenantID, hash string, ephemeral bo
 	}
 }
 
+func TestDeviceAuthCRUD(t *testing.T) {
+	runStoreTests(t, func(t *testing.T, st Store) {
+		ctx := context.Background()
+		now := time.Now().UTC()
+		rec := api.DeviceAuth{
+			UserCode: "ABCD-EFGH", MachineKey: "mk", Status: "pending",
+			ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now,
+		}
+		if err := st.CreateDeviceAuth(ctx, "hash1", rec); err != nil {
+			t.Fatalf("CreateDeviceAuth: %v", err)
+		}
+		if err := st.CreateDeviceAuth(ctx, "hash1", rec); err == nil {
+			t.Fatal("expected duplicate device auth conflict")
+		}
+		got, err := st.GetDeviceAuthByHash(ctx, "hash1")
+		if err != nil || got.DeviceCodeHash != "hash1" || got.Status != "pending" {
+			t.Fatalf("GetDeviceAuthByHash = %+v, %v", got, err)
+		}
+		if byCode, err := st.GetDeviceAuthByUserCode(ctx, "abcd-efgh"); err != nil || byCode.DeviceCodeHash != "hash1" {
+			t.Fatalf("GetDeviceAuthByUserCode = %+v, %v", byCode, err)
+		}
+		updated, err := st.UpdateDeviceAuth(ctx, "hash1", func(d *api.DeviceAuth) error {
+			d.Status = "approved"
+			d.TenantID = "acme"
+			d.GrantIssued = true
+			return nil
+		})
+		if err != nil || updated.Status != "approved" || updated.TenantID != "acme" || !updated.GrantIssued {
+			t.Fatalf("UpdateDeviceAuth = %+v, %v", updated, err)
+		}
+		if _, err := st.GetDeviceAuthByHash(ctx, "missing"); err == nil {
+			t.Fatal("expected missing device auth error")
+		}
+		if _, err := st.GetDeviceAuthByUserCode(ctx, "ZZZZ-ZZZZ"); err == nil {
+			t.Fatal("expected missing user code error")
+		}
+		if _, err := st.UpdateDeviceAuth(ctx, "missing", func(*api.DeviceAuth) error { return nil }); err == nil {
+			t.Fatal("expected missing update error")
+		}
+	})
+}
+
 func TestMembersCRUD(t *testing.T) {
 	runStoreTests(t, func(t *testing.T, st Store) {
 		ctx := context.Background()

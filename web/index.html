@@ -28,6 +28,18 @@
       <p class="muted">Runtime configuration is loaded from <code>/config.json</code> (API URL and auth mode).</p>
     </section>
 
+    <section id="approval-view" class="card hidden">
+      <h1>Approve device login</h1>
+      <p>Approval code: <strong id="approval-code"></strong></p>
+      <p class="muted">Enter the tenant for this device. Connect with the admin token above first if you have not already.</p>
+      <div class="form-row">
+        <label>Tenant slug<input id="approval-tenant" placeholder="acme"></label>
+        <label>Network ID (optional)<input id="approval-network" placeholder="default"></label>
+        <button id="approve-device" type="button">Approve device</button>
+      </div>
+      <p id="approval-result" class="muted"></p>
+    </section>
+
     <section id="app-view" class="hidden">
       <nav id="tenant-bar" class="tenant-bar"></nav>
       <section id="content"></section>

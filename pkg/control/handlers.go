@@ -35,6 +35,279 @@ var (
 	validRoles = map[string]bool{api.RoleMember: true, api.RoleTenantAdmin: true}
 )
 
+func (s *Server) handleDeviceStart(w http.ResponseWriter, r *http.Request) {
+	raw, err := readBody(r, maxBodyBytes)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	var req api.DeviceAuthStartRequest
+	if err := decodeOptionalJSON(raw, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	machineKeyRaw := strings.TrimSpace(req.MachineKey)
+	if machineKeyRaw == "" {
+		writeError(w, api.ErrBadRequest("invalid_machine_key", "machineKey is required"))
+		return
+	}
+	pub, err := auth.DecodePublicKey(machineKeyRaw)
+	if err != nil {
+		writeError(w, api.ErrBadRequest("invalid_machine_key", "machineKey must be a base64-encoded Ed25519 public key"))
+		return
+	}
+	machineKey := auth.EncodePublicKey(pub)
+	deviceCode, err := newSecretToken("", 32)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	userCode, err := newUserCode()
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	now := s.now().UTC()
+	const deviceTTL = 10 * time.Minute
+	rec := api.DeviceAuth{
+		UserCode:   userCode,
+		MachineKey: machineKey,
+		Status:     "pending",
+		ExpiresAt:  now.Add(deviceTTL),
+		CreatedAt:  now,
+	}
+	if err := s.store.CreateDeviceAuth(r.Context(), hashSecret(deviceCode), rec); err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	verificationBase := s.cfg.ConsoleURL
+	if verificationBase == "" {
+		if s.cfg.Domain != "" {
+			verificationBase = "https://" + s.cfg.Domain
+		} else {
+			verificationBase = s.requestBaseURL(r)
+		}
+	}
+	verifyURL := strings.TrimRight(verificationBase, "/") + "/login?code=" + url.QueryEscape(userCode)
+	writeJSON(w, http.StatusOK, api.DeviceAuthStartResponse{
+		DeviceCode:       deviceCode,
+		UserCode:         userCode,
+		VerificationURL:  verifyURL,
+		ExpiresInSeconds: int(deviceTTL / time.Second),
+		IntervalSeconds:  2,
+	})
+}
+
+func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	raw, err := readBody(r, maxBodyBytes)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	var req api.DeviceAuthApproveRequest
+	if err := decodeJSON(raw, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	userCode := strings.ToUpper(strings.TrimSpace(req.UserCode))
+	tenantID := strings.TrimSpace(req.TenantID)
+	networkID := strings.TrimSpace(req.NetworkID)
+	if userCode == "" || tenantID == "" {
+		writeError(w, api.ErrBadRequest("invalid_request", "userCode and tenantId are required"))
+		return
+	}
+	tenant, err := s.store.GetTenant(r.Context(), tenantID)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	if networkID == "" {
+		networkID = tenant.DefaultNetworkID
+	}
+	if _, err := s.store.GetNetwork(r.Context(), tenantID, networkID); err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	rec, err := s.store.GetDeviceAuthByUserCode(r.Context(), userCode)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	now := s.now().UTC()
+	updated, err := s.store.UpdateDeviceAuth(r.Context(), rec.DeviceCodeHash, func(d *api.DeviceAuth) error {
+		if d.GrantIssued || d.Status == "consumed" {
+			return api.ErrConflict("device_auth_consumed", "device authorization has already been issued")
+		}
+		if !d.ExpiresAt.After(now) {
+			d.Status = "expired"
+			return api.NewError(http.StatusGone, "device_code_expired", "device code has expired; restart login")
+		}
+		d.Status = "approved"
+		d.TenantID = tenantID
+		d.NetworkID = networkID
+		d.ApprovedBy = "platform_admin"
+		return nil
+	})
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDevicePoll(w http.ResponseWriter, r *http.Request) {
+	raw, err := readBody(r, maxBodyBytes)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	var req api.DeviceAuthPollRequest
+	if err := decodeJSON(raw, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	deviceCode := strings.TrimSpace(req.DeviceCode)
+	if deviceCode == "" {
+		writeError(w, api.ErrBadRequest("invalid_request", "deviceCode is required"))
+		return
+	}
+	codeHash := hashSecret(deviceCode)
+	rec, err := s.store.GetDeviceAuthByHash(r.Context(), codeHash)
+	if err != nil {
+		var apiErr *api.Error
+		if errors.As(err, &apiErr) && apiErr.Code == "not_found" {
+			writeError(w, api.ErrNotFound("device authorization"))
+			return
+		}
+		s.writeLogged(w, err)
+		return
+	}
+	nodeID := r.Header.Get(auth.HeaderNodeID)
+	timestamp := r.Header.Get(auth.HeaderTimestamp)
+	nonce := r.Header.Get(auth.HeaderNonce)
+	signature := r.Header.Get(auth.HeaderSignature)
+	if nodeID == "" || timestamp == "" || nonce == "" || signature == "" {
+		writeError(w, api.ErrUnauthorized("missing_signature_headers", "MachineKey signature headers are required"))
+		return
+	}
+	if len(nonce) < 16 || len(nonce) > 128 {
+		writeError(w, api.ErrUnauthorized("invalid_nonce", "nonce must be between 16 and 128 characters"))
+		return
+	}
+	now := s.now().UTC()
+	if err := auth.CheckTimestamp(timestamp, now); err != nil {
+		writeError(w, api.ErrUnauthorized("invalid_timestamp", "%s", err.Error()))
+		return
+	}
+	pub, err := auth.DecodePublicKey(rec.MachineKey)
+	if err != nil {
+		writeError(w, api.ErrUnauthorized("invalid_device_key", "device authorization has an invalid MachineKey"))
+		return
+	}
+	if nodeID != keys.DeriveNodeID(pub) {
+		writeError(w, api.ErrUnauthorized("invalid_node_id", "X-FP-Node-ID does not match the device MachineKey"))
+		return
+	}
+	if err := auth.Verify(rec.MachineKey, r.Method, r.URL.Path, r.URL.RawQuery, timestamp, nonce, signature, raw); err != nil {
+		writeError(w, api.ErrUnauthorized("invalid_signature", "MachineKey signature verification failed"))
+		return
+	}
+	fresh, err := s.store.UseNonce(r.Context(), "device:"+codeHash, nonce, now.Add(2*auth.ClockSkew))
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	if !fresh {
+		writeError(w, api.ErrUnauthorized("replayed_nonce", "request nonce was already used"))
+		return
+	}
+	const grantTTL = 10 * time.Minute
+	if rec.Status == "expired" || !rec.ExpiresAt.After(now) {
+		if rec.Status != "expired" {
+			_, _ = s.store.UpdateDeviceAuth(r.Context(), codeHash, func(d *api.DeviceAuth) error {
+				if !d.GrantIssued {
+					d.Status = "expired"
+				}
+				return nil
+			})
+		}
+		writeJSON(w, http.StatusOK, api.DeviceAuthPollResponse{Status: "expired"})
+		return
+	}
+	if rec.GrantIssued {
+		writeError(w, api.ErrConflict("device_grant_used", "device authorization grant was already issued"))
+		return
+	}
+	if rec.Status == "pending" {
+		writeJSON(w, http.StatusOK, api.DeviceAuthPollResponse{Status: "pending"})
+		return
+	}
+	if rec.Status != "approved" {
+		writeJSON(w, http.StatusOK, api.DeviceAuthPollResponse{Status: rec.Status})
+		return
+	}
+	if _, err := s.store.GetTenant(r.Context(), rec.TenantID); err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	if _, err := s.store.GetNetwork(r.Context(), rec.TenantID, rec.NetworkID); err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	grantToken, err := newSecretToken("fpg_", 32)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	grantHash := hashSecret(grantToken)
+	if _, err := s.store.UpdateDeviceAuth(r.Context(), codeHash, func(d *api.DeviceAuth) error {
+		if d.GrantIssued || d.Status != "approved" {
+			return api.ErrConflict("device_grant_used", "device authorization grant was already issued")
+		}
+		if !d.ExpiresAt.After(now) {
+			return api.NewError(http.StatusGone, "device_code_expired", "device code has expired")
+		}
+		d.GrantIssued = true
+		return nil
+	}); err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	if err := s.store.CreateAuthKey(r.Context(), rec.TenantID, &api.AuthKey{
+		TenantID:  rec.TenantID,
+		NetworkID: rec.NetworkID,
+		Reusable:  false,
+		ExpiresAt: now.Add(grantTTL),
+		CreatedAt: now,
+	}, grantHash); err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, api.DeviceAuthPollResponse{
+		Status:           "approved",
+		EnrollmentToken:  grantToken,
+		TenantID:         rec.TenantID,
+		NetworkID:        rec.NetworkID,
+		ExpiresInSeconds: int(grantTTL / time.Second),
+	})
+}
+
+func newUserCode() (string, error) {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	raw := make([]byte, 8)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	out := make([]byte, 8)
+	for i, b := range raw {
+		out[i] = alphabet[int(b)%len(alphabet)]
+	}
+	return string(out[:4]) + "-" + string(out[4:]), nil
+}
+
 func defaultPolicyJSON() json.RawMessage {
 	return json.RawMessage(`{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]}`)
 }
@@ -857,13 +1130,24 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	inviteToken := strings.TrimSpace(req.InviteToken)
 	authKey := strings.TrimSpace(req.AuthKey)
-	if inviteToken != "" && authKey != "" {
-		writeError(w, api.ErrBadRequest("invalid_request", "provide either inviteToken or authKey, not both"))
+	enrollmentGrant := strings.TrimSpace(req.EnrollmentGrant)
+	credCount := 0
+	for _, c := range []string{inviteToken, authKey, enrollmentGrant} {
+		if c != "" {
+			credCount++
+		}
+	}
+	if credCount > 1 {
+		writeError(w, api.ErrBadRequest("invalid_request", "provide only one of inviteToken, authKey, or enrollmentGrant"))
 		return
+	}
+	authCredential := authKey
+	if enrollmentGrant != "" {
+		authCredential = enrollmentGrant
 	}
 	// Tags are an authorization boundary: they may only be assigned by an
 	// auth key (which carries operator-configured tags), never self-asserted
-	// by an invite enrollment.
+	// by an invite or device-login enrollment.
 	if len(tags) > 0 && authKey == "" {
 		writeError(w, api.ErrForbidden("tag_ownership_required", "tags can only be assigned through an auth key"))
 		return
@@ -889,7 +1173,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		NetworkID:   strings.TrimSpace(req.NetworkID),
 		Node:        node,
 		InviteHash:  hashSecretIfSet(inviteToken),
-		AuthKeyHash: hashSecretIfSet(authKey),
+		AuthKeyHash: hashSecretIfSet(authCredential),
 		Now:         s.now(),
 	})
 	if err != nil {

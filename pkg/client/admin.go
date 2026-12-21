@@ -133,6 +133,15 @@ func (a *AdminClient) DeleteNode(ctx context.Context, tenantID, nodeID string) e
 	return a.do(ctx, http.MethodDelete, "/v1/tenants/"+url.PathEscape(tenantID)+"/nodes/"+url.PathEscape(nodeID), nil, nil)
 }
 
+// ApproveDeviceAuth approves a pending browser device login for a tenant.
+func (a *AdminClient) ApproveDeviceAuth(ctx context.Context, req api.DeviceAuthApproveRequest) (*api.DeviceAuth, error) {
+	var out api.DeviceAuth
+	if err := a.do(ctx, http.MethodPost, "/v1/auth/device/approve", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ListMembers lists tenant memberships and roles.
 func (a *AdminClient) ListMembers(ctx context.Context, tenantID string) ([]api.Member, error) {
 	var out struct {

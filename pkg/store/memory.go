@@ -36,32 +36,34 @@ type authKeyRecord struct {
 // used for tests, local development, and as the reference semantics for
 // durable backends.
 type Memory struct {
-	mu        sync.RWMutex
-	tenants   map[string]*api.Tenant
-	members   map[string]map[string]api.Member
-	networks  map[string]map[string]*api.Network
-	nodes     map[string]map[string]*api.Node
-	presences map[string]map[string]*api.Presence
-	invites   map[string]map[string]*inviteRecord
-	authKeys  map[string]map[string]*authKeyRecord
-	snapshots map[string]map[string]*api.Snapshot
-	nonces    map[string]time.Time
-	dns       map[string]map[string]map[string]api.DNSRecord
+	mu         sync.RWMutex
+	tenants    map[string]*api.Tenant
+	members    map[string]map[string]api.Member
+	networks   map[string]map[string]*api.Network
+	nodes      map[string]map[string]*api.Node
+	presences  map[string]map[string]*api.Presence
+	invites    map[string]map[string]*inviteRecord
+	authKeys   map[string]map[string]*authKeyRecord
+	snapshots  map[string]map[string]*api.Snapshot
+	nonces     map[string]time.Time
+	dns        map[string]map[string]map[string]api.DNSRecord
+	deviceAuth map[string]api.DeviceAuth
 }
 
 // NewMemory returns an empty in-memory store.
 func NewMemory() *Memory {
 	return &Memory{
-		tenants:   make(map[string]*api.Tenant),
-		members:   make(map[string]map[string]api.Member),
-		networks:  make(map[string]map[string]*api.Network),
-		nodes:     make(map[string]map[string]*api.Node),
-		presences: make(map[string]map[string]*api.Presence),
-		invites:   make(map[string]map[string]*inviteRecord),
-		authKeys:  make(map[string]map[string]*authKeyRecord),
-		snapshots: make(map[string]map[string]*api.Snapshot),
-		nonces:    make(map[string]time.Time),
-		dns:       make(map[string]map[string]map[string]api.DNSRecord),
+		tenants:    make(map[string]*api.Tenant),
+		members:    make(map[string]map[string]api.Member),
+		networks:   make(map[string]map[string]*api.Network),
+		nodes:      make(map[string]map[string]*api.Node),
+		presences:  make(map[string]map[string]*api.Presence),
+		invites:    make(map[string]map[string]*inviteRecord),
+		authKeys:   make(map[string]map[string]*authKeyRecord),
+		snapshots:  make(map[string]map[string]*api.Snapshot),
+		nonces:     make(map[string]time.Time),
+		dns:        make(map[string]map[string]map[string]api.DNSRecord),
+		deviceAuth: make(map[string]api.DeviceAuth),
 	}
 }
 
@@ -1021,6 +1023,60 @@ func (m *Memory) PutSnapshot(_ context.Context, tenantID, networkID string, s *a
 	}
 	m.snapshots[tenantID][networkID] = cloneSnapshot(s)
 	return nil
+}
+
+func (m *Memory) CreateDeviceAuth(_ context.Context, deviceCodeHash string, rec api.DeviceAuth) error {
+	if strings.TrimSpace(deviceCodeHash) == "" {
+		return api.ErrBadRequest("invalid_request", "device code hash is required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.deviceAuth[deviceCodeHash]; exists {
+		return api.ErrConflict("device_auth_exists", "device authorization already exists")
+	}
+	rec.DeviceCodeHash = deviceCodeHash
+	m.deviceAuth[deviceCodeHash] = rec
+	return nil
+}
+
+func (m *Memory) GetDeviceAuthByHash(_ context.Context, deviceCodeHash string) (*api.DeviceAuth, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rec, ok := m.deviceAuth[deviceCodeHash]
+	if !ok {
+		return nil, api.ErrNotFound("device authorization")
+	}
+	cp := rec
+	return &cp, nil
+}
+
+func (m *Memory) GetDeviceAuthByUserCode(_ context.Context, userCode string) (*api.DeviceAuth, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, rec := range m.deviceAuth {
+		if strings.EqualFold(rec.UserCode, userCode) {
+			cp := rec
+			return &cp, nil
+		}
+	}
+	return nil, api.ErrNotFound("device authorization")
+}
+
+func (m *Memory) UpdateDeviceAuth(_ context.Context, deviceCodeHash string, fn func(*api.DeviceAuth) error) (*api.DeviceAuth, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.deviceAuth[deviceCodeHash]
+	if !ok {
+		return nil, api.ErrNotFound("device authorization")
+	}
+	cp := rec
+	if err := fn(&cp); err != nil {
+		return nil, err
+	}
+	cp.DeviceCodeHash = deviceCodeHash
+	m.deviceAuth[deviceCodeHash] = cp
+	out := cp
+	return &out, nil
 }
 
 func (m *Memory) UseNonce(_ context.Context, nodeID, nonce string, expires time.Time) (bool, error) {

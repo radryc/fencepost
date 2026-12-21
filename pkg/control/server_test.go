@@ -554,6 +554,109 @@ func TestFullMeshLifecycle(t *testing.T) {
 	}
 }
 
+func TestDeviceAuthFlow(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	status, raw := h.admin(http.MethodPost, "/v1/admin/tenants", h.token, map[string]any{"slug": "acme", "maxEndpoints": 2})
+	if status != http.StatusCreated {
+		t.Fatalf("create tenant = %d %s", status, raw)
+	}
+	id := newIdentity(t)
+	c := client.New(h.ts.URL, id)
+
+	start, err := c.StartDeviceAuth(ctx, id.MachinePublic)
+	if err != nil {
+		t.Fatalf("StartDeviceAuth: %v", err)
+	}
+	if start.DeviceCode == "" || start.UserCode == "" || !strings.Contains(start.VerificationURL, "code="+start.UserCode) {
+		t.Fatalf("start response = %+v", start)
+	}
+	if start.ExpiresInSeconds != 600 || start.IntervalSeconds == 0 {
+		t.Fatalf("start timing = %+v", start)
+	}
+
+	// Pending poll requires valid MachineKey signature and returns pending.
+	pending, err := c.PollDeviceAuth(ctx, start.DeviceCode)
+	if err != nil {
+		t.Fatalf("poll pending: %v", err)
+	}
+	if pending.Status != "pending" || pending.EnrollmentToken != "" {
+		t.Fatalf("pending poll = %+v", pending)
+	}
+
+	// Invalid approval inputs.
+	if status, _ := h.admin(http.MethodPost, "/v1/auth/device/approve", h.token, map[string]any{"userCode": "NOPE-NOPE", "tenantId": "acme"}); status != http.StatusNotFound {
+		t.Fatalf("approve unknown code status = %d, want 404", status)
+	}
+	if status, _ := h.admin(http.MethodPost, "/v1/auth/device/approve", h.token, map[string]any{"userCode": start.UserCode, "tenantId": "missing"}); status != http.StatusNotFound {
+		t.Fatalf("approve missing tenant status = %d, want 404", status)
+	}
+	if status, _ := h.admin(http.MethodPost, "/v1/auth/device/approve", "", map[string]any{"userCode": start.UserCode, "tenantId": "acme"}); status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated approve status = %d, want 401", status)
+	}
+
+	status, raw = h.admin(http.MethodPost, "/v1/auth/device/approve", h.token, map[string]any{
+		"userCode": strings.ToLower(start.UserCode), "tenantId": "acme",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("approve = %d %s", status, raw)
+	}
+	var approved api.DeviceAuth
+	if err := json.Unmarshal(raw, &approved); err != nil {
+		t.Fatal(err)
+	}
+	if approved.Status != "approved" || approved.TenantID != "acme" || approved.NetworkID != "default" {
+		t.Fatalf("approved = %+v", approved)
+	}
+
+	poll, err := c.PollDeviceAuth(ctx, start.DeviceCode)
+	if err != nil {
+		t.Fatalf("poll approved: %v", err)
+	}
+	if poll.Status != "approved" || !strings.HasPrefix(poll.EnrollmentToken, "fpg_") || poll.TenantID != "acme" || poll.NetworkID != "default" {
+		t.Fatalf("approved poll = %+v", poll)
+	}
+	// Grant is single-use.
+	if _, err := c.PollDeviceAuth(ctx, start.DeviceCode); err == nil {
+		t.Fatal("second poll after grant should fail")
+	} else {
+		var apiErr *api.Error
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict || apiErr.Code != "device_grant_used" {
+			t.Fatalf("second poll error = %v, want 409 device_grant_used", err)
+		}
+	}
+
+	// Register using the enrollment grant.
+	req := regReq(id, "browser-node", api.OSUbuntu, nil)
+	req.EnrollmentGrant = poll.EnrollmentToken
+	resp, err := c.Register(ctx, req)
+	if err != nil {
+		t.Fatalf("register with grant: %v", err)
+	}
+	if resp.TenantID != "acme" || resp.IPv4 != "100.120.0.1" || resp.Hostname != "browser-node" {
+		t.Fatalf("registration = %+v", resp)
+	}
+	// Grant cannot be reused.
+	other := newIdentity(t)
+	req2 := regReq(other, "other", api.OSLinux, nil)
+	req2.EnrollmentGrant = poll.EnrollmentToken
+	if status, raw := h.postRaw("/v1/nodes/register", req2); status != http.StatusForbidden {
+		t.Fatalf("reused enrollment grant status = %d %s", status, raw)
+	}
+
+	// Invalid start body / machine key.
+	if status, raw := h.postRaw("/v1/auth/device/start", map[string]any{}); status != http.StatusBadRequest {
+		t.Fatalf("empty device start = %d %s", status, raw)
+	}
+	if status, raw := h.postRaw("/v1/auth/device/start", map[string]any{"machineKey": "bad!"}); status != http.StatusBadRequest {
+		t.Fatalf("bad machine key start = %d %s", status, raw)
+	}
+	// Poll with unknown device code.
+	if _, err := c.PollDeviceAuth(ctx, "unknown-device-code"); err == nil {
+		t.Fatal("poll unknown device code should fail")
+	}
+}
+
 func TestMemberManagement(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t)

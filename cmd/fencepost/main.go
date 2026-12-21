@@ -15,6 +15,7 @@ const usageText = `fencepost — plug-and-play P2P mesh VPN & MagicDNS
 
 Usage:
   fencepost join <invite-link>       Enroll this device from a fencepost:// invite
+  fencepost login                    Enroll via browser-assisted device login (approve in console/CLI)
   fencepost up [flags]               Connect / refresh enrollment (prompts for server domain on first run)
   fencepost status [--json]          Show daemon status, peers, paths, endpoints, and data-plane state
   fencepost sync                     Refresh the cached netmap now (via fencepostd when running)
@@ -33,6 +34,7 @@ Operator commands (platform admin token via --admin-token or FENCEPOST_ADMIN_TOK
   fencepost invite create <tenant> [--max-uses <N>] [--role member|tenant_admin] [--ttl 24h]
   fencepost invite list <tenant>
   fencepost invite revoke <tenant> <invite-id>
+  fencepost device approve <user-code> --tenant <slug> [--network default]
 
 fencepost up flags:
   --control-url https://api.vpn.example.com   API base URL (no compiled default)
@@ -75,6 +77,10 @@ func run(args []string) error {
 		return nil
 	case "join":
 		return cmdJoin(args[1:])
+	case "login":
+		return cmdLogin(args[1:])
+	case "device":
+		return cmdDevice(args[1:])
 	case "up":
 		return cmdUp(args[1:])
 	case "down":

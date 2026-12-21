@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS nonces (
 	PRIMARY KEY (node_id, nonce)
 );
 CREATE INDEX IF NOT EXISTS idx_nonces_expiry ON nonces (expires_unix_nano);
+CREATE TABLE IF NOT EXISTS device_auth (
+	device_code_hash TEXT PRIMARY KEY,
+	user_code TEXT NOT NULL,
+	data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_device_auth_user_code ON device_auth (user_code);
 `
 
 // SQLite is a durable Store backed by a single SQLite database using pure-Go
@@ -1854,6 +1860,123 @@ func (s *SQLite) PutSnapshot(ctx context.Context, tenantID, networkID string, sn
 			ON CONFLICT(tenant_id, network_id) DO UPDATE SET data = excluded.data`, tenantID, networkID, raw)
 		return err
 	})
+}
+
+// CreateDeviceAuth persists a pending device login record keyed by hash of
+// the device code.
+func (s *SQLite) CreateDeviceAuth(ctx context.Context, deviceCodeHash string, rec api.DeviceAuth) error {
+	if strings.TrimSpace(deviceCodeHash) == "" {
+		return api.ErrBadRequest("invalid_request", "device code hash is required")
+	}
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		var existing string
+		err := tx.QueryRow(`SELECT data FROM device_auth WHERE device_code_hash = ?`, deviceCodeHash).Scan(&existing)
+		if err == nil {
+			return api.ErrConflict("device_auth_exists", "device authorization already exists")
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		rec.DeviceCodeHash = deviceCodeHash
+		raw, err := marshalRow(rec)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT INTO device_auth (device_code_hash, user_code, data) VALUES (?, ?, ?)`,
+			deviceCodeHash, strings.ToUpper(rec.UserCode), raw)
+		return err
+	})
+}
+
+// GetDeviceAuthByHash loads a device auth record by device code hash.
+func (s *SQLite) GetDeviceAuthByHash(ctx context.Context, deviceCodeHash string) (*api.DeviceAuth, error) {
+	var out *api.DeviceAuth
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var raw string
+		err := tx.QueryRow(`SELECT data FROM device_auth WHERE device_code_hash = ?`, deviceCodeHash).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return api.ErrNotFound("device authorization")
+		}
+		if err != nil {
+			return err
+		}
+		var rec api.DeviceAuth
+		if err := unmarshalRow(raw, &rec); err != nil {
+			return err
+		}
+		rec.DeviceCodeHash = deviceCodeHash
+		out = &rec
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetDeviceAuthByUserCode loads a device auth record by user code.
+func (s *SQLite) GetDeviceAuthByUserCode(ctx context.Context, userCode string) (*api.DeviceAuth, error) {
+	var out *api.DeviceAuth
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var hash, raw string
+		err := tx.QueryRow(`SELECT device_code_hash, data FROM device_auth WHERE UPPER(user_code) = UPPER(?)`, userCode).Scan(&hash, &raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return api.ErrNotFound("device authorization")
+		}
+		if err != nil {
+			return err
+		}
+		var rec api.DeviceAuth
+		if err := unmarshalRow(raw, &rec); err != nil {
+			return err
+		}
+		rec.DeviceCodeHash = hash
+		out = &rec
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// UpdateDeviceAuth atomically applies fn to a device auth record.
+func (s *SQLite) UpdateDeviceAuth(ctx context.Context, deviceCodeHash string, fn func(*api.DeviceAuth) error) (*api.DeviceAuth, error) {
+	var out *api.DeviceAuth
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var raw string
+		err := tx.QueryRow(`SELECT data FROM device_auth WHERE device_code_hash = ?`, deviceCodeHash).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return api.ErrNotFound("device authorization")
+		}
+		if err != nil {
+			return err
+		}
+		var rec api.DeviceAuth
+		if err := unmarshalRow(raw, &rec); err != nil {
+			return err
+		}
+		rec.DeviceCodeHash = deviceCodeHash
+		if err := fn(&rec); err != nil {
+			return err
+		}
+		rec.DeviceCodeHash = deviceCodeHash
+		newRaw, err := marshalRow(rec)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE device_auth SET user_code = ?, data = ? WHERE device_code_hash = ?`,
+			strings.ToUpper(rec.UserCode), newRaw, deviceCodeHash); err != nil {
+			return err
+		}
+		cp := rec
+		out = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // UseNonce atomically records a request nonce, returning false if it is still

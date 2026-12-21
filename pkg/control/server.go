@@ -59,6 +59,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /.well-known/fencepost", s.handleWellKnown)
 
+	// Browser-assisted device login flow.
+	s.mux.HandleFunc("POST /v1/auth/device/start", s.handleDeviceStart)
+	s.mux.HandleFunc("POST /v1/auth/device/approve", s.handleDeviceApprove)
+	s.mux.HandleFunc("POST /v1/auth/device/poll", s.handleDevicePoll)
+
 	// Platform admin: tenants.
 	s.mux.HandleFunc("POST /v1/admin/tenants", s.handleCreateTenant)
 	s.mux.HandleFunc("GET /v1/admin/tenants", s.handleListTenants)

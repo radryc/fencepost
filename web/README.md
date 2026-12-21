@@ -26,5 +26,7 @@ Runtime `/config.json` fields:
 
 The current console uses the platform-admin bearer token for management API
 calls (tenants/quotas, nodes, members, invites, auth keys, ACL policy, and
-MagicDNS records). Browser OIDC login is a planned Phase 2 follow-up; when it
-lands, `/config.json` will select the auth mode without rebuilding the SPA.
+MagicDNS records). Opening a device-login link (`/login?code=XXXX-XXXX`)
+shows an approval panel that binds the pending device to a tenant/network.
+Browser OIDC login is a planned Phase 2 follow-up; when it lands,
+`/config.json` will select the auth mode without rebuilding the SPA.

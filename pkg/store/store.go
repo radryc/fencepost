@@ -95,6 +95,12 @@ type Store interface {
 	// Nonce replay protection. It returns false when the nonce was already
 	// consumed and has not yet expired.
 	UseNonce(ctx context.Context, nodeID, nonce string, expires time.Time) (bool, error)
+
+	// Device login flow.
+	CreateDeviceAuth(ctx context.Context, deviceCodeHash string, rec api.DeviceAuth) error
+	GetDeviceAuthByHash(ctx context.Context, deviceCodeHash string) (*api.DeviceAuth, error)
+	GetDeviceAuthByUserCode(ctx context.Context, userCode string) (*api.DeviceAuth, error)
+	UpdateDeviceAuth(ctx context.Context, deviceCodeHash string, fn func(*api.DeviceAuth) error) (*api.DeviceAuth, error)
 }
 
 // Clone helpers keep store boundaries copy-safe.
