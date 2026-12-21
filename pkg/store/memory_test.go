@@ -29,6 +29,14 @@ func storeFactories() []storeFactory {
 			t.Cleanup(func() { _ = st.Close() })
 			return st
 		}},
+		{name: "monofs", open: func(t *testing.T) Store {
+			st, err := NewMonoFS(filepath.Join(t.TempDir(), "control.json"))
+			if err != nil {
+				t.Fatalf("NewMonoFS: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			return st
+		}},
 	}
 }
 

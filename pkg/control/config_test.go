@@ -68,6 +68,12 @@ func TestParseConfigValidationAndHelp(t *testing.T) {
 	if _, err := ParseConfig([]string{"--store", "sqlite", "--sqlite-path", ""}, envMap(nil), &errBuf); err == nil {
 		t.Fatal("expected empty sqlite path to be rejected")
 	}
+	if _, err := ParseConfig([]string{"--store", "monofs", "--monofs-path", ""}, envMap(nil), &errBuf); err == nil {
+		t.Fatal("expected empty monofs path to be rejected")
+	}
+	if cfg, err := ParseConfig([]string{"--store", "monofs"}, envMap(nil), &errBuf); err != nil || cfg.MonoFSPath == "" {
+		t.Fatalf("monofs defaults rejected: cfg=%+v err=%v", cfg, err)
+	}
 	if cfg, err := ParseConfig([]string{"--store", "sqlite"}, envMap(nil), &errBuf); err != nil || cfg.SQLitePath == "" {
 		t.Fatalf("sqlite defaults rejected: cfg=%+v err=%v", cfg, err)
 	}

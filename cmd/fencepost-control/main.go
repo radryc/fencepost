@@ -47,6 +47,15 @@ func main() {
 		st = sq
 		closer = sq.Close
 		defer closer()
+	case "monofs":
+		mf, err := store.NewMonoFS(cfg.MonoFSPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fencepost-control: open monofs store:", err)
+			os.Exit(1)
+		}
+		st = mf
+		closer = mf.Close
+		defer closer()
 	case "memory":
 		st = store.NewMemory()
 	default:
@@ -69,8 +78,11 @@ func main() {
 		logger.Warn("admin API disabled: set --admin-token or FENCEPOST_ADMIN_TOKEN to manage tenants")
 	}
 	storeLabel := cfg.Store
-	if cfg.Store == "sqlite" {
+	switch cfg.Store {
+	case "sqlite":
 		storeLabel = "sqlite:" + cfg.SQLitePath
+	case "monofs":
+		storeLabel = "monofs:" + cfg.MonoFSPath
 	}
 	logger.Info("fencepost-control starting",
 		"version", version.Version,
