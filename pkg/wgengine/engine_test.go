@@ -209,6 +209,42 @@ func TestEngineWireGuardDataPlaneOverMagicSock(t *testing.T) {
 		t.Fatalf("A received %x, want %x", gotA, pktBA)
 	}
 
+	// Rotated preshared keys are retained across netmap refresh and used by
+	// subsequent WireGuard handshakes.
+	var psk [32]byte
+	for i := range psk {
+		psk[i] = byte(0x40 + i)
+	}
+	if err := engA.SetPeerPSK("node-b", psk); err != nil {
+		t.Fatalf("SetPeerPSK A: %v", err)
+	}
+	if err := engB.SetPeerPSK("node-a", psk); err != nil {
+		t.Fatalf("SetPeerPSK B: %v", err)
+	}
+	if got, ok := engA.PeerPSK("node-b"); !ok || got != psk {
+		t.Fatalf("PeerPSK = %x, %v; want %x", got, ok, psk)
+	}
+	if err := engB.UpdateNetmap(nmB); err != nil {
+		t.Fatalf("UpdateNetmap B with PSK: %v", err)
+	}
+	if err := engA.UpdateNetmap(nmA); err != nil {
+		t.Fatalf("UpdateNetmap A with PSK: %v", err)
+	}
+	if got, ok := engA.PeerPSK("node-b"); !ok || got != psk {
+		t.Fatal("PSK was not retained across UpdateNetmap")
+	}
+	pktPSK := testIPv4Packet(t, "100.120.0.1", "100.120.0.2", "psk-rotated-traffic")
+	if err := tunA.inject(pktPSK); err != nil {
+		t.Fatal(err)
+	}
+	gotPSK, err := tunB.nextPacket(8 * time.Second)
+	if err != nil {
+		t.Fatalf("receive after PSK rotation: %v", err)
+	}
+	if !bytes.Equal(gotPSK, pktPSK) {
+		t.Fatalf("received %x, want %x", gotPSK, pktPSK)
+	}
+
 	// Endpoint updates from Disco paths reconfigure the existing peer.
 	if err := engA.SetPeerEndpoint("node-b", sockB.LocalAddr().String()); err != nil {
 		t.Fatalf("SetPeerEndpoint: %v", err)

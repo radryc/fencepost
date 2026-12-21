@@ -40,7 +40,8 @@ go test -v ./pkg/policy ./pkg/filter ./pkg/tun ./pkg/ipc
 | `pkg/disco` | NaCl-box Ping/Pong framing, tamper/wrong-key rejection, UDP server probing. |
 | `pkg/policy` | ACL schema validation, selector/port/group matching, rule ordering, default deny, fail-closed invalid policies. |
 | `pkg/filter` | Receiver-side TUN write filtering, allowed/denied TCP ports, malformed packet drop, deny-all, offset handling. |
-| `pkg/tun` | TUN route planning, mesh CIDR routes vs per-peer split routes on uplink overlap, DNS plan/search vs routing-only domains, resolvconf fallback/seams, invalid interface errors. |
+| `pkg/tun` | TUN route planning, mesh CIDR routes vs per-peer split routes on uplink overlap, DNS plan/search vs routing-only domains, resolvconf fallback/seams, direct resolv.conf backup/restore, invalid interface errors. |
+| `pkg/pqc` | Ephemeral ML-KEM-768 two-phase PSK exchange (`propose`/`ack`/`commit`), deterministic initiator selection, HKDF-SHA3-256 derivation with epoch/previous-PSK binding, key confirmation, idempotent retransmission, tamper rejection and safe fallback to previous PSK. |
 
 ## 2. Fast local end-to-end test (no root required)
 
@@ -309,4 +310,5 @@ go test -race -count=10 ./pkg/wgengine -run TestEngineWireGuard
 - Real systemd-resolved D-Bus calls cannot be exercised without a running system bus; the `resolvconf` fallback is covered by tests and the D-Bus path should be validated on a systemd host as in section 4.
 - Direct managed `/etc/resolv.conf` fallback is unit-tested with temporary files (atomic backup/restore and symlink refusal); exercise it end-to-end only on a disposable host/namespace because it rewrites the resolver config while active.
 - Real TUN tests require root/CAP_NET_ADMIN and are not part of the unprivileged unit suite; the WireGuard data path is covered in userspace by `TestEngineWireGuardDataPlaneOverMagicSock`, and the TUN/route/DNS integration can be exercised in an unprivileged user+network namespace as shown in section 4.
-- Relay fallback, UPnP/NAT-PMP, PQ-PSK, connector, web console, Firestore/OIDC, packaging, and tray helper are future milestones and not covered yet.
+- Relay fallback, connector, `lb-edge`/Strata CLI integration, Firestore store, Firebase browser popup auth, packaging tool execution, Windows firewall runtime validation, and tray helper are future milestones and not covered yet.
+- PQ-PSK: the ML-KEM-768 two-phase commit state machine and WireGuard PSK injection/retention are implemented and unit-tested; the chunked UDP transport orchestration that drives rotations between live daemons is still pending.

@@ -48,6 +48,7 @@ type Engine struct {
 	filter       *fpfilter.Device
 	iface        string
 	peers        map[string]string // nodeID -> peer NodeKey as UAPI hex
+	peerPSKs     map[string][32]byte
 	planKey      string
 	routePlan    tunpkg.RoutePlan
 	osConfigErr  string
@@ -79,9 +80,10 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		cfg.Logger = slog.Default()
 	}
 	return &Engine{
-		cfg:    cfg,
-		logger: cfg.Logger,
-		peers:  make(map[string]string),
+		cfg:      cfg,
+		logger:   cfg.Logger,
+		peers:    make(map[string]string),
+		peerPSKs: make(map[string][32]byte),
 	}, nil
 }
 
@@ -136,6 +138,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.iface = iface
 	e.managedTun = managedTun
 	e.peers = make(map[string]string)
+	e.peerPSKs = make(map[string][32]byte)
 	e.started = true
 	e.mu.Unlock()
 	return nil
@@ -167,6 +170,7 @@ func (e *Engine) Close() error {
 	e.filter = nil
 	e.started = false
 	e.peers = make(map[string]string)
+	e.peerPSKs = make(map[string][32]byte)
 	e.planKey = ""
 	e.routePlan = tunpkg.RoutePlan{}
 	e.osConfigErr = ""
@@ -192,6 +196,10 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	e.mu.Lock()
 	dev := e.dev
 	started := e.started
+	existingPSKs := make(map[string][32]byte, len(e.peerPSKs))
+	for k, v := range e.peerPSKs {
+		existingPSKs[k] = v
+	}
 	e.mu.Unlock()
 	if !started || dev == nil {
 		return errors.New("wgengine: engine is not started")
@@ -203,6 +211,7 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	var b strings.Builder
 	b.WriteString("replace_peers=true\n")
 	newPeers := make(map[string]string, len(nm.Peers))
+	newPSKs := make(map[string][32]byte)
 	for _, p := range nm.Peers {
 		if p.NodeKey == "" || p.IPv4 == "" {
 			continue
@@ -218,6 +227,10 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 		}
 		newPeers[p.ID] = pubHex
 		b.WriteString("public_key=" + pubHex + "\n")
+		if psk, ok := existingPSKs[p.ID]; ok {
+			b.WriteString("preshared_key=" + hex.EncodeToString(psk[:]) + "\n")
+			newPSKs[p.ID] = psk
+		}
 		if endpoint := choosePeerEndpoint(p, paths[p.ID]); endpoint != "" {
 			b.WriteString("endpoint=" + endpoint + "\n")
 		}
@@ -234,6 +247,7 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	}
 	e.mu.Lock()
 	e.peers = newPeers
+	e.peerPSKs = newPSKs
 	e.mu.Unlock()
 	filterErr := e.updateFilter(nm)
 	e.reconcileOS(nm)
@@ -482,6 +496,38 @@ func (e *Engine) SetPeerEndpoint(nodeID, endpoint string) error {
 		return fmt.Errorf("wgengine: update endpoint for %s: %w", nodeID, err)
 	}
 	return nil
+}
+
+// SetPeerPSK installs a rotated 32-byte preshared key for one peer. The PSK is
+// retained across later netmap refreshes until replaced or the peer is
+// removed.
+func (e *Engine) SetPeerPSK(nodeID string, psk [32]byte) error {
+	e.mu.Lock()
+	dev := e.dev
+	pubHex, ok := e.peers[nodeID]
+	started := e.started
+	e.mu.Unlock()
+	if !started || dev == nil || !ok {
+		return nil
+	}
+	cfg := "public_key=" + pubHex + "\npreshared_key=" + hex.EncodeToString(psk[:]) + "\n\n"
+	if err := dev.IpcSet(cfg); err != nil {
+		return fmt.Errorf("wgengine: update preshared key for %s: %w", nodeID, err)
+	}
+	e.mu.Lock()
+	if cur, exists := e.peers[nodeID]; exists && cur == pubHex {
+		e.peerPSKs[nodeID] = psk
+	}
+	e.mu.Unlock()
+	return nil
+}
+
+// PeerPSK returns the installed preshared key for a peer, if any.
+func (e *Engine) PeerPSK(nodeID string) ([32]byte, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	psk, ok := e.peerPSKs[nodeID]
+	return psk, ok
 }
 
 // PeerCount returns the number of configured WireGuard peers.
