@@ -1009,6 +1009,24 @@ func (s *Server) handlePunch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, api.ErrForbidden("cross_network_punch", "target node is in a different network"))
 		return
 	}
+	// Enforce network ACL reachability before queueing a rendezvous signal.
+	// The receiver-side filter remains authoritative for actual traffic; the
+	// control plane denies rendezvous for pairs that policy cannot allow.
+	net, err := s.store.GetNetwork(r.Context(), tenantID, caller.NetworkID)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	compiled, err := policy.Compile(net.PolicyJSON, nodeView(target), []api.NodeView{nodeView(caller)})
+	if err != nil {
+		writeError(w, api.ErrForbidden("acl_denied", "network policy could not be evaluated for this punch"))
+		return
+	}
+	callerIP, err := netip.ParseAddr(strings.TrimSpace(caller.IPv4))
+	if err != nil || !compiled.AllowsAnyInbound(callerIP) {
+		writeError(w, api.ErrForbidden("acl_denied", "network ACL policy does not permit %s to reach %s", caller.Hostname, target.Hostname))
+		return
+	}
 	now := s.now()
 	if !s.allowPunch(caller.ID, now) {
 		writeError(w, api.NewError(http.StatusTooManyRequests, "rate_limited", "too many punch requests; retry shortly"))

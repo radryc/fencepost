@@ -100,6 +100,41 @@ func TestPolicyWildcardAndNameSelectors(t *testing.T) {
 	}
 }
 
+func TestAllowsAnyInbound(t *testing.T) {
+	self := mustNode("self", "server", "100.120.0.2", "", "tag:server")
+	peers := []api.NodeView{
+		mustNode("client", "laptop", "100.120.0.1", "", "tag:client"),
+		mustNode("guest", "guest", "100.120.0.3", "", "tag:guest"),
+	}
+	raw := json.RawMessage(`{"acls":[
+		{"action":"deny","src":["tag:guest"],"dst":["*:*"]},
+		{"action":"accept","src":["tag:client"],"dst":["tag:server:443"]}
+	]}`)
+	compiled, err := Compile(raw, self, peers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !compiled.AllowsAnyInbound(netip.MustParseAddr("100.120.0.1")) {
+		t.Fatal("client should be allowed for punch reachability")
+	}
+	if compiled.AllowsAnyInbound(netip.MustParseAddr("100.120.0.3")) {
+		t.Fatal("guest should be denied")
+	}
+	if compiled.AllowsAnyInbound(netip.MustParseAddr("100.120.0.99")) {
+		t.Fatal("unknown peer should be denied")
+	}
+	allowAll, err := Compile(json.RawMessage(`{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]}`), self, peers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !allowAll.AllowsAnyInbound(netip.MustParseAddr("100.120.0.1")) || !allowAll.AllowsAnyInbound(netip.MustParseAddr("100.120.0.99")) {
+		t.Fatal("wildcard accept should allow any source")
+	}
+	if !(&Compiled{AllowAll: true}).AllowsAnyInbound(netip.MustParseAddr("100.120.0.1")) {
+		t.Fatal("nil/allow-all policy should allow")
+	}
+}
+
 func TestPolicyCompileEmptyAndInvalid(t *testing.T) {
 	if c, err := Compile(nil, api.NodeView{}, nil); err != nil || !c.AllowAll {
 		t.Fatalf("nil policy = %+v, err=%v; want allow-all", c, err)

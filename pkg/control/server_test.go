@@ -464,6 +464,31 @@ func TestFullMeshLifecycle(t *testing.T) {
 		t.Fatalf("dns record delete did not refresh netmap: etag %q -> %q records=%+v", etagA4b, etagA4, nmA3c.DNSRecords)
 	}
 
+	// Control-plane punch ACL reachability check.
+	status, raw = h.admin(http.MethodPut, "/v1/tenants/acme/networks/default/policy", h.token, []byte(`{"acls":[{"action":"accept","src":["10.0.0.0/8"],"dst":["*:*"]}]}`))
+	if status != 200 {
+		t.Fatalf("put deny policy = %d %s", status, raw)
+	}
+	if _, err := cA.Punch(ctx, "acme", idB.NodeID, api.PunchRequest{PunchID: "acl-denied", Endpoints: []string{"192.168.1.10:41820"}}); err == nil {
+		t.Fatal("punch should be denied by ACL policy")
+	} else {
+		var apiErr *api.Error
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden || apiErr.Code != "acl_denied" {
+			t.Fatalf("denied punch error = %v, want 403 acl_denied", err)
+		}
+	}
+	status, raw = h.admin(http.MethodPut, "/v1/tenants/acme/networks/default/policy", h.token, []byte(`{"acls":[{"action":"accept","src":["100.120.0.1/32"],"dst":["100.120.0.2/32:443"]}]}`))
+	if status != 200 {
+		t.Fatalf("put allow policy = %d %s", status, raw)
+	}
+	if _, err := cA.Punch(ctx, "acme", idB.NodeID, api.PunchRequest{PunchID: "acl-allowed", Endpoints: []string{"192.168.1.10:41820"}}); err != nil {
+		t.Fatalf("punch should be allowed by ACL policy: %v", err)
+	}
+	status, raw = h.admin(http.MethodPut, "/v1/tenants/acme/networks/default/policy", h.token, []byte(`{"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]}`))
+	if status != 200 {
+		t.Fatalf("restore permissive policy = %d %s", status, raw)
+	}
+
 	// Revoke B: A's map drops B and keyEpoch advances; B is told revoked.
 	status, raw = h.admin(http.MethodDelete, "/v1/tenants/acme/nodes/"+idB.NodeID, h.token, nil)
 	if status != http.StatusNoContent {

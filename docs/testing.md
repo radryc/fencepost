@@ -246,6 +246,7 @@ curl -fsS -X PUT \
 
 Assign `tag:client` / `tag:server` via auth-key tags (create auth keys with `"tags":["tag:server"]`, `"tags":["tag:client"]`) and register nodes with them. Verify:
 - Control rejects invalid policies (bad action, missing src/dst, bad ports, unknown group) with HTTP 400 `invalid_policy`.
+- Control rejects punch rendezvous with HTTP 403 `acl_denied` when the current policy has no accept path from the initiator to the target.
 - Netmap pulls include the policy.
 - With two real nodes, traffic to allowed ports succeeds and traffic to other ports is dropped by the receiver filter; automated tests cover this end-to-end in `TestEngineReceiverACLPolicy`, `pkg/policy`, and `pkg/filter`.
 

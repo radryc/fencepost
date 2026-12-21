@@ -407,6 +407,55 @@ func (c *Compiled) Evaluate(srcIP, dstIP netip.Addr, proto uint8, dstPort uint16
 	return false
 }
 
+// AllowsAnyInbound reports whether the compiled policy has an accept rule
+// matching any traffic from srcIP to this node (ports/protocol ignored). It is
+// used by the control plane to decide whether a punch rendezvous between two
+// peers is worth permitting.
+func (c *Compiled) AllowsAnyInbound(srcIP netip.Addr) bool {
+	if c == nil || c.AllowAll {
+		return true
+	}
+	srcIP = srcIP.Unmap()
+	peer := c.peers[srcIP]
+	if peer == nil {
+		// Punch reachability may see a wildcard/prefix rule; evaluate against
+		// a synthetic node carrying only the source IP.
+		peer = &nodeInfo{}
+		if srcIP.Is4() {
+			peer.ipv4 = srcIP
+		} else if srcIP.Is6() {
+			peer.ipv6 = srcIP
+		}
+	}
+	for _, rule := range c.rules {
+		if !rule.matchesSrc(peer, c.self, c.groups) {
+			continue
+		}
+		if !rule.matchesAnyDst(c) {
+			continue
+		}
+		return rule.action == "accept"
+	}
+	return false
+}
+
+func (r compiledRule) matchesAnyDst(c *Compiled) bool {
+	for _, d := range r.dst {
+		if d.sel.matchesNode(c.self, c.self, c.groups) {
+			return true
+		}
+		if d.sel.kind == "prefix" {
+			if c.selfIPv4.IsValid() && d.sel.matchesIP(c.selfIPv4) {
+				return true
+			}
+			if c.selfIPv6.IsValid() && d.sel.matchesIP(c.selfIPv6) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r compiledRule) matchesSrc(peer, self *nodeInfo, groups map[string]map[string]bool) bool {
 	for _, sel := range r.src {
 		if sel.matchesNode(peer, self, groups) {
