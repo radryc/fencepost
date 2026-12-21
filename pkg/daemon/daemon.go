@@ -221,6 +221,9 @@ func (d *Daemon) Status() api.DaemonStatus {
 		st.DataPlaneActive = true
 		st.TUNInterface = eng.InterfaceName()
 		st.DataPlanePeers = eng.PeerCount()
+		st.Routes = eng.Routes()
+		st.ExcludedUplinks = eng.ExcludedUplinks()
+		st.OSConfigError = eng.OSConfigError()
 	}
 	return st
 }
@@ -512,7 +515,7 @@ func (d *Daemon) ensureDataPlane(id *keys.Identity, mesh *wgengine.MagicSock) *w
 	d.engineAttempted = true
 	d.engineInitErr = ""
 	d.mu.Lock()
-	d.status.DataPlane = fmt.Sprintf("tun %s ready (OS address/route/DNS configuration pending)", e.InterfaceName())
+	d.status.DataPlane = fmt.Sprintf("tun %s ready (split-DNS configuration pending)", e.InterfaceName())
 	d.status.DataPlaneLastError = ""
 	d.mu.Unlock()
 	if nm := d.getNetmap(); nm != nil {

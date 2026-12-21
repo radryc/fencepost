@@ -37,13 +37,17 @@ type Engine struct {
 	cfg    EngineConfig
 	logger *slog.Logger
 
-	mu      sync.Mutex
-	started bool
-	closed  bool
-	dev     *device.Device
-	tunDev  wgtun.Device
-	iface   string
-	peers   map[string]string // nodeID -> peer NodeKey as UAPI hex
+	mu          sync.Mutex
+	started     bool
+	closed      bool
+	managedTun  bool // true when Engine created the TUN and should configure OS networking
+	dev         *device.Device
+	tunDev      wgtun.Device
+	iface       string
+	peers       map[string]string // nodeID -> peer NodeKey as UAPI hex
+	planKey     string
+	routePlan   tunpkg.RoutePlan
+	osConfigErr string
 }
 
 // NewEngine validates cfg and constructs an Engine. Call Start to create the
@@ -89,6 +93,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Unlock()
 
 	tunDev := e.cfg.Tun
+	managedTun := tunDev == nil
 	if tunDev == nil {
 		var err error
 		tunDev, err = tunpkg.Create(e.cfg.InterfaceName, e.cfg.MTU)
@@ -120,6 +125,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.dev = dev
 	e.tunDev = tunDev
 	e.iface = iface
+	e.managedTun = managedTun
 	e.peers = make(map[string]string)
 	e.started = true
 	e.mu.Unlock()
@@ -151,6 +157,9 @@ func (e *Engine) Close() error {
 	e.dev = nil
 	e.started = false
 	e.peers = make(map[string]string)
+	e.planKey = ""
+	e.routePlan = tunpkg.RoutePlan{}
+	e.osConfigErr = ""
 	e.mu.Unlock()
 	if dev != nil {
 		dev.Close()
@@ -208,7 +217,117 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	e.mu.Lock()
 	e.peers = newPeers
 	e.mu.Unlock()
+	e.reconcileOS(nm)
 	return nil
+}
+
+// reconcileOS computes and applies TUN addresses and mesh routes. Only
+// engines that created their own TUN (not test-injected devices) perform OS
+// configuration.
+func (e *Engine) reconcileOS(nm *api.Netmap) {
+	e.mu.Lock()
+	managed := e.managedTun
+	iface := e.iface
+	mtu := e.cfg.MTU
+	e.mu.Unlock()
+	if !managed || iface == "" || nm == nil || nm.Self.IPv4 == "" || nm.Network.CIDR == "" {
+		return
+	}
+	ip, err := netip.ParseAddr(nm.Self.IPv4)
+	if err != nil {
+		e.setOSConfigErr(fmt.Errorf("invalid self IPv4 %q: %w", nm.Self.IPv4, err))
+		return
+	}
+	cidr, err := netip.ParsePrefix(nm.Network.CIDR)
+	if err != nil {
+		e.setOSConfigErr(fmt.Errorf("invalid mesh CIDR %q: %w", nm.Network.CIDR, err))
+		return
+	}
+	var ipv6 netip.Addr
+	if nm.Self.IPv6 != "" {
+		if a, err := netip.ParseAddr(nm.Self.IPv6); err == nil && a.Is6() {
+			ipv6 = a
+		}
+	}
+	peerIPs := make([]netip.Addr, 0, len(nm.Peers))
+	for _, p := range nm.Peers {
+		if a, err := netip.ParseAddr(p.IPv4); err == nil && a.Is4() {
+			peerIPs = append(peerIPs, a)
+		}
+	}
+	uplinks, err := tunpkg.UplinkPrefixes()
+	if err != nil {
+		e.setOSConfigErr(fmt.Errorf("enumerate uplink prefixes: %w", err))
+		return
+	}
+	plan, err := tunpkg.PlanNetwork(tunpkg.NetworkConfig{
+		InterfaceName:  iface,
+		IPv4:           ip,
+		IPv6:           ipv6,
+		MeshCIDR:       cidr,
+		PeerIPs:        peerIPs,
+		UplinkPrefixes: uplinks,
+		MTU:            mtu,
+	})
+	if err != nil {
+		e.setOSConfigErr(err)
+		return
+	}
+	key := plan.Key()
+	e.mu.Lock()
+	if e.planKey == key && e.osConfigErr == "" {
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Unlock()
+	if err := tunpkg.ApplyNetwork(plan); err != nil {
+		e.setOSConfigErr(err)
+		e.logger.Debug("OS interface/route configuration failed", "error", err)
+		return
+	}
+	e.mu.Lock()
+	e.routePlan = plan
+	e.planKey = key
+	e.osConfigErr = ""
+	e.mu.Unlock()
+}
+
+func (e *Engine) setOSConfigErr(err error) {
+	e.mu.Lock()
+	if err != nil {
+		e.osConfigErr = err.Error()
+	}
+	e.mu.Unlock()
+}
+
+// Routes returns the currently applied interface route prefixes.
+func (e *Engine) Routes() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, len(e.routePlan.Routes))
+	for i, p := range e.routePlan.Routes {
+		out[i] = p.String()
+	}
+	return out
+}
+
+// ExcludedUplinks returns overlapping physical prefixes that forced split
+// per-peer routing.
+func (e *Engine) ExcludedUplinks() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, len(e.routePlan.ExcludedUplinks))
+	for i, p := range e.routePlan.ExcludedUplinks {
+		out[i] = p.String()
+	}
+	return out
+}
+
+// OSConfigError returns the last interface/route configuration error, if any.
+func (e *Engine) OSConfigError() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.osConfigErr
 }
 
 // SetPeerEndpoint updates one peer's WireGuard endpoint, for example after a

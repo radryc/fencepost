@@ -115,6 +115,9 @@ type DaemonStatus struct {
 	NATMapping               string       `json:"natMapping,omitempty"`
 	FastPolling              bool         `json:"fastPolling,omitempty"`
 	TUNInterface             string       `json:"tunInterface,omitempty"`
+	Routes                   []string     `json:"routes,omitempty"`
+	ExcludedUplinks          []string     `json:"excludedUplinks,omitempty"`
+	OSConfigError            string       `json:"osConfigError,omitempty"`
 	DataPlaneActive          bool         `json:"dataPlaneActive"`
 	DataPlanePeers           int          `json:"dataPlanePeers,omitempty"`
 	DataPlaneLastError       string       `json:"dataPlaneLastError,omitempty"`

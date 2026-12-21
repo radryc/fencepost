@@ -226,6 +226,36 @@ func TestEngineWireGuardDataPlaneOverMagicSock(t *testing.T) {
 	}
 }
 
+func TestEngineOSConfigErrorSurfaced(t *testing.T) {
+	id := newKeyIdentity(t)
+	sock := startSock(t, "node-os", id)
+	tunDev := newFakeTUN("fp0", 1280)
+	eng, err := NewEngine(EngineConfig{NodeID: "node-os", NodeKey: id.NodeKey(), Magic: sock, Tun: tunDev, Logger: quietLog()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a managed TUN whose interface does not exist so ApplyNetwork
+	// fails without touching real host networking.
+	eng.mu.Lock()
+	eng.managedTun = true
+	eng.iface = "fp-missing-test0"
+	eng.mu.Unlock()
+	eng.reconcileOS(&api.Netmap{
+		Network: api.NetworkInfo{CIDR: "100.120.0.0/13"},
+		Self:    api.NodeView{IPv4: "100.120.0.1"},
+	})
+	if eng.OSConfigError() == "" {
+		t.Fatal("expected OSConfigError after ApplyNetwork failure")
+	}
+	if len(eng.Routes()) != 0 || len(eng.ExcludedUplinks()) != 0 {
+		t.Fatalf("failed plan should not be recorded: routes=%v excluded=%v", eng.Routes(), eng.ExcludedUplinks())
+	}
+}
+
 func TestEngineRequiresStartedMagicSock(t *testing.T) {
 	id := newKeyIdentity(t)
 	m, err := New(Config{NodeID: "node", DiscoKey: id.DiscoKey(), ListenAddr: "127.0.0.1:0", Logger: quietLog()})
