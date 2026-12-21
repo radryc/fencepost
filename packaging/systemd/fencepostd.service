@@ -1,0 +1,43 @@
+[Unit]
+Description=Fencepost P2P mesh VPN daemon
+Documentation=https://github.com/radryc/fencepost
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/fencepostd \
+  --state-dir /var/lib/fencepost \
+  --ipc-socket /run/fencepost/fencepostd.sock \
+  --tun fp0 \
+  --dns-listen 100.120.0.53:53
+Restart=on-failure
+RestartSec=3
+StateDirectory=fencepost
+StateDirectoryMode=0700
+RuntimeDirectory=fencepost
+RuntimeDirectoryMode=0755
+# The IPC socket is chmod 0660 by fencepostd (root:<group>).
+User=root
+Group=fencepost
+
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=false
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/fencepost /run/fencepost
+# Required for /dev/net/tun and D-Bus access to systemd-resolved.
+DeviceAllow=/dev/net/tun rw
+# If using systemd-resolved over the system D-Bus; relax or remove if using resolvconf.
+# ProtectSystem=strict keeps the filesystem read-only except state/runtime dirs.
+
+[Install]
+WantedBy=multi-user.target

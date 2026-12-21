@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>Fencepost</short>
+  <description>Fencepost peer-to-peer mesh VPN UDP transport.</description>
+  <port protocol="udp" port="41820"/>
+</service>

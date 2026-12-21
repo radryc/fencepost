@@ -1,0 +1,12 @@
+rules_version = '2';
+
+// Fencepost clients and the Web Console never access Firestore directly.
+// Every mutation and netmap pull goes through fencepost-control using the
+// Admin SDK, which enforces tenant isolation, quotas, ACLs, and key epochs.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

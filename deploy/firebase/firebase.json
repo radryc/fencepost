@@ -1,0 +1,36 @@
+{
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "hosting": {
+    "public": "../../web",
+    "ignore": ["firebase.json", "**/.*", "**/node_modules/**", "config.example.json", "README.md"],
+    "rewrites": [
+      {
+        "source": "/api/**",
+        "run": {
+          "serviceId": "fencepost-control",
+          "region": "us-central1"
+        }
+      },
+      {
+        "source": "/.well-known/fencepost",
+        "run": {
+          "serviceId": "fencepost-control",
+          "region": "us-central1"
+        }
+      },
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ],
+    "headers": [
+      {
+        "source": "/config.json",
+        "headers": [{ "key": "Cache-Control", "value": "no-store" }]
+      }
+    ]
+  }
+}
