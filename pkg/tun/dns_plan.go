@@ -147,6 +147,34 @@ func PlanDNS(cfg DNSConfig) (DNSPlan, error) {
 	}, nil
 }
 
+// ParseNameservers extracts unique IPv4/IPv6 nameserver addresses from a
+// resolv.conf document.
+func ParseNameservers(content []byte) []netip.Addr {
+	out := make([]netip.Addr, 0)
+	seen := make(map[netip.Addr]bool)
+	for _, line := range strings.Split(string(content), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "nameserver" {
+			continue
+		}
+		addr, err := netip.ParseAddr(strings.Trim(fields[1], "[]"))
+		if err != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		if seen[addr] {
+			continue
+		}
+		seen[addr] = true
+		out = append(out, addr)
+	}
+	return out
+}
+
 func normalizeDNSDomain(raw string) (string, error) {
 	name := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
 	if name == "" {

@@ -180,6 +180,8 @@ resolvconf -l
 # Look for fp0.fencepost containing nameserver 100.120.0.53 and search fp.internal
 ```
 
+On minimal systems with neither systemd-resolved nor `resolvconf`, fencepostd falls back to atomically managing `/etc/resolv.conf` (backup at `/etc/resolv.conf.fencepost.bak`) and restores the original on `down`/shutdown. It refuses to replace a symlink. In this mode MagicDNS forwards non-mesh DNS queries to the upstream nameservers captured from the original `/etc/resolv.conf`; queries for mesh suffixes always stay local.
+
 Test `down` cleanup:
 
 ```bash
@@ -287,6 +289,6 @@ go test -race -count=10 ./pkg/wgengine -run TestEngineWireGuard
 
 - Windows service, named-pipe IPC, Wintun, and NRPT split-DNS are not implemented yet; Windows client validation is still pending.
 - Real systemd-resolved D-Bus calls cannot be exercised without a running system bus; the `resolvconf` fallback is covered by tests and the D-Bus path should be validated on a systemd host as in section 4.
-- Direct managed `/etc/resolv.conf` fallback (when neither systemd-resolved nor resolvconf exists) is not implemented; `doctor`/`status` will report a split-DNS configuration error.
-- Real TUN tests require root/CAP_NET_ADMIN and are not part of the unprivileged unit suite; the WireGuard data path is covered in userspace by `TestEngineWireGuardDataPlaneOverMagicSock`.
+- Direct managed `/etc/resolv.conf` fallback is unit-tested with temporary files (atomic backup/restore and symlink refusal); exercise it end-to-end only on a disposable host/namespace because it rewrites the resolver config while active.
+- Real TUN tests require root/CAP_NET_ADMIN and are not part of the unprivileged unit suite; the WireGuard data path is covered in userspace by `TestEngineWireGuardDataPlaneOverMagicSock`, and the TUN/route/DNS integration can be exercised in an unprivileged user+network namespace as shown in section 4.
 - Relay fallback, UPnP/NAT-PMP, PQ-PSK, connector, web console, Firestore/OIDC, packaging, and tray helper are future milestones and not covered yet.

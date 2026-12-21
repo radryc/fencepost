@@ -72,6 +72,14 @@ func TestPlanDNSNetworkDomainOverridesRoutingOnly(t *testing.T) {
 	}
 }
 
+func TestParseNameservers(t *testing.T) {
+	data := []byte("# comment\n; other\nnameserver 9.9.9.9\nnameserver 9.9.9.9\nnameserver 2001:4860:4860::8888\nsearch example.test\nnameserver not-an-ip\n")
+	got := ParseNameservers(data)
+	if len(got) != 2 || got[0].String() != "9.9.9.9" || got[1].String() != "2001:4860:4860::8888" {
+		t.Fatalf("ParseNameservers = %v", got)
+	}
+}
+
 func TestPlanDNSValidation(t *testing.T) {
 	validAddr := netip.MustParseAddr("100.120.0.53")
 	bad := []DNSConfig{

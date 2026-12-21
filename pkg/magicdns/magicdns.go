@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -30,19 +31,65 @@ type record struct {
 // Resolver answers DNS queries from an in-memory netmap index. Update swaps
 // the index atomically, so readers never observe a partially updated netmap.
 type Resolver struct {
-	mu    sync.RWMutex
-	names map[string]record // canonical lowercase FQDN (no trailing dot) -> addresses
-	rev   map[string]string // in-addr.arpa name -> canonical FQDN
-	ttl   uint32
+	mu              sync.RWMutex
+	names           map[string]record // canonical lowercase FQDN (no trailing dot) -> addresses
+	rev             map[string]string // in-addr.arpa name -> canonical FQDN
+	ttl             uint32
+	upstreams       []netip.AddrPort
+	servedDomains   []string
+	upstreamTimeout time.Duration
 }
 
 // NewResolver returns a resolver with no records loaded.
 func NewResolver() *Resolver {
 	return &Resolver{
-		names: make(map[string]record),
-		rev:   make(map[string]string),
-		ttl:   DefaultTTL,
+		names:           make(map[string]record),
+		rev:             make(map[string]string),
+		ttl:             DefaultTTL,
+		upstreamTimeout: 2 * time.Second,
 	}
+}
+
+// SetUpstreams configures recursive upstream DNS servers used when a query is
+// outside the locally served split-DNS domains (for example when the OS uses
+// the direct resolv.conf fallback and sends all queries to MagicDNS).
+func (r *Resolver) SetUpstreams(upstreams []netip.AddrPort) {
+	out := make([]netip.AddrPort, 0, len(upstreams))
+	seen := make(map[netip.AddrPort]bool, len(upstreams))
+	for _, up := range upstreams {
+		if !up.IsValid() || up.Port() == 0 {
+			continue
+		}
+		up = netip.AddrPortFrom(up.Addr().Unmap(), up.Port())
+		if seen[up] {
+			continue
+		}
+		seen[up] = true
+		out = append(out, up)
+	}
+	r.mu.Lock()
+	r.upstreams = out
+	r.mu.Unlock()
+}
+
+// SetServedDomains configures the domain suffixes that are authoritative in
+// this resolver. Unknown names under these suffixes return NXDOMAIN locally
+// instead of being forwarded upstream.
+func (r *Resolver) SetServedDomains(domains []string) {
+	out := make([]string, 0, len(domains))
+	seen := make(map[string]bool, len(domains))
+	for _, d := range domains {
+		n := normalizeName(d)
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	r.mu.Lock()
+	r.servedDomains = out
+	r.mu.Unlock()
 }
 
 // SetTTL overrides the answer TTL for future updates.
@@ -158,7 +205,7 @@ func (r *Resolver) Handle(query []byte) []byte {
 		ttl := r.ttl
 		r.mu.RUnlock()
 		if target == "" {
-			rcode = dnsmessage.RCodeNameError
+			return r.forwardOrNameError(query, hdr, q, key)
 		} else if ptr, err := dnsmessage.NewName(target + "."); err == nil {
 			answers = append(answers, dnsmessage.Resource{
 				Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET, TTL: ttl},
@@ -171,8 +218,7 @@ func (r *Resolver) Handle(query []byte) []byte {
 		ttl := r.ttl
 		r.mu.RUnlock()
 		if !ok {
-			rcode = dnsmessage.RCodeNameError
-			break
+			return r.forwardOrNameError(query, hdr, q, key)
 		}
 		if (q.Type == dnsmessage.TypeA || q.Type == dnsmessage.TypeALL) && rec.ipv4.IsValid() && rec.ipv4.Is4() {
 			answers = append(answers, dnsmessage.Resource{
@@ -193,10 +239,56 @@ func (r *Resolver) Handle(query []byte) []byte {
 		_, ok := r.names[key]
 		r.mu.RUnlock()
 		if !ok {
-			rcode = dnsmessage.RCodeNameError
+			return r.forwardOrNameError(query, hdr, q, key)
 		}
 	}
 	return buildResponse(hdr, q, rcode, answers)
+}
+
+func (r *Resolver) forwardOrNameError(query []byte, hdr dnsmessage.Header, q dnsmessage.Question, key string) []byte {
+	r.mu.RLock()
+	served := append([]string(nil), r.servedDomains...)
+	upstreams := append([]netip.AddrPort(nil), r.upstreams...)
+	timeout := r.upstreamTimeout
+	r.mu.RUnlock()
+	for _, d := range served {
+		if key == d || strings.HasSuffix(key, "."+d) {
+			return buildResponse(hdr, q, dnsmessage.RCodeNameError, nil)
+		}
+	}
+	if len(upstreams) == 0 {
+		return buildResponse(hdr, q, dnsmessage.RCodeNameError, nil)
+	}
+	for _, up := range upstreams {
+		if resp := exchangeUDP(query, up.String(), timeout); resp != nil {
+			return resp
+		}
+	}
+	return buildResponse(hdr, q, dnsmessage.RCodeServerFailure, nil)
+}
+
+func exchangeUDP(query []byte, addr string, timeout time.Duration) []byte {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	conn, err := net.DialTimeout("udp", addr, timeout)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write(query); err != nil {
+		return nil
+	}
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if err != nil || n < 12 || len(query) < 2 {
+		return nil
+	}
+	if buf[0] != query[0] || buf[1] != query[1] {
+		return nil
+	}
+	return append([]byte(nil), buf[:n]...)
 }
 
 func buildResponse(req dnsmessage.Header, q dnsmessage.Question, rcode dnsmessage.RCode, answers []dnsmessage.Resource) []byte {

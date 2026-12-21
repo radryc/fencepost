@@ -5,7 +5,9 @@ package tun
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -36,6 +38,8 @@ type DNSHandle struct {
 	backend        string
 	linkIndex      int
 	resolvconfPath string
+	original       []byte
+	originalMode   os.FileMode
 }
 
 // Backend reports which resolver integration was used.
@@ -61,6 +65,12 @@ func (h *DNSHandle) Revert() error {
 		return revertSystemdResolved(conn, h.linkIndex)
 	case "resolvconf":
 		return runResolvconf(context.Background(), h.resolvconfPath, []string{"-d", h.plan.InterfaceName + ".fencepost"}, "")
+	case "resolv.conf":
+		if err := writeFileAtomic(h.resolvconfPath, h.original, h.originalMode); err != nil {
+			return fmt.Errorf("restore %s: %w", h.resolvconfPath, err)
+		}
+		_ = os.Remove(h.resolvconfPath + ".fencepost.bak")
+		return nil
 	}
 	return nil
 }
@@ -70,6 +80,7 @@ var (
 	systemBusConnect   = dbus.SystemBus
 	resolvconfLookPath = exec.LookPath
 	commandRunner      = defaultRunCommand
+	resolvConfPath     = "/etc/resolv.conf"
 )
 
 func defaultRunCommand(ctx context.Context, name string, args []string, stdin string) ([]byte, error) {
@@ -108,7 +119,7 @@ func ApplyDNS(plan DNSPlan) (*DNSHandle, error) {
 		}
 	}
 
-	var rcErr error
+	var rcErr, directErr error
 	if path, err := resolvconfLookPath("resolvconf"); err != nil {
 		rcErr = err
 	} else if err := runResolvconf(context.Background(), path, []string{"-a", plan.InterfaceName + ".fencepost"}, plan.ResolvConf()); err != nil {
@@ -117,7 +128,76 @@ func ApplyDNS(plan DNSPlan) (*DNSHandle, error) {
 		return &DNSHandle{plan: plan, backend: "resolvconf", resolvconfPath: path}, nil
 	}
 
-	return nil, fmt.Errorf("tun: configure split DNS: systemd-resolved unavailable (%v); resolvconf fallback unavailable (%v)", dbusErr, rcErr)
+	if handle, err := applyDirectResolvConf(plan); err == nil {
+		return handle, nil
+	} else {
+		directErr = err
+	}
+
+	return nil, fmt.Errorf("tun: configure split DNS: systemd-resolved unavailable (%v); resolvconf fallback unavailable (%v); direct resolv.conf fallback unavailable (%v)", dbusErr, rcErr, directErr)
+}
+
+func applyDirectResolvConf(plan DNSPlan) (*DNSHandle, error) {
+	path := resolvConfPath
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to replace symlink %s", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	original, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	mode := info.Mode().Perm()
+	if mode == 0 {
+		mode = 0o644
+	}
+	backupPath := path + ".fencepost.bak"
+	if err := writeFileAtomic(backupPath, original, 0o600); err != nil {
+		return nil, fmt.Errorf("write backup %s: %w", backupPath, err)
+	}
+	if err := writeFileAtomic(path, []byte(plan.ResolvConf()), mode); err != nil {
+		_ = os.Remove(backupPath)
+		return nil, fmt.Errorf("write %s: %w", path, err)
+	}
+	return &DNSHandle{
+		plan:           plan,
+		backend:        "resolv.conf",
+		resolvconfPath: path,
+		original:       append([]byte(nil), original...),
+		originalMode:   mode,
+	}, nil
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".fencepost-resolv-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 func applySystemdResolved(conn *dbus.Conn, linkIndex int, plan DNSPlan) error {

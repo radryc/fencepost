@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -20,9 +21,14 @@ import (
 	"github.com/radryc/fencepost/pkg/ipc"
 	"github.com/radryc/fencepost/pkg/keys"
 	"github.com/radryc/fencepost/pkg/magicdns"
+	tunpkg "github.com/radryc/fencepost/pkg/tun"
 	"github.com/radryc/fencepost/pkg/version"
 	"github.com/radryc/fencepost/pkg/wgengine"
 )
+
+// systemResolvConfPath is captured before any direct resolv.conf fallback is
+// applied so MagicDNS can forward non-mesh queries to the original upstreams.
+var systemResolvConfPath = "/etc/resolv.conf"
 
 // DataPlaneInactive is reported when the WireGuard/TUN data plane is not
 // currently running.
@@ -159,8 +165,39 @@ func New(opts Options) (*Daemon, error) {
 			DataPlane: DataPlaneInactive,
 		},
 	}
+	d.loadUpstreamDNS()
+	d.resolver.SetServedDomains(servedDomainsForNetmap(nil))
 	d.loadInitialState()
 	return d, nil
+}
+
+func (d *Daemon) loadUpstreamDNS() {
+	data, err := os.ReadFile(systemResolvConfPath)
+	if err != nil {
+		return
+	}
+	meshCIDR := netip.MustParsePrefix("100.120.0.0/13")
+	upstreams := make([]netip.AddrPort, 0)
+	for _, addr := range tunpkg.ParseNameservers(data) {
+		if addr.Is4() && meshCIDR.Contains(addr.Unmap()) {
+			continue // never forward back into the mesh/MagicDNS address
+		}
+		upstreams = append(upstreams, netip.AddrPortFrom(addr, 53))
+	}
+	d.resolver.SetUpstreams(upstreams)
+}
+
+func servedDomainsForNetmap(nm *api.Netmap) []string {
+	domains := []string{"strata.local", "strata.internal"}
+	if nm != nil {
+		if nm.Network.Domain != "" {
+			domains = append(domains, nm.Network.Domain)
+		}
+		if nm.Network.PublicMeshDomain != "" {
+			domains = append(domains, nm.Network.PublicMeshDomain)
+		}
+	}
+	return domains
 }
 
 func (d *Daemon) loadInitialState() {
@@ -1166,6 +1203,7 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 	if mesh := d.meshPtr(); mesh != nil {
 		mesh.UpdateNetmap(nm)
 	}
+	d.resolver.SetServedDomains(servedDomainsForNetmap(nm))
 	d.updateEngineNetmap(nm)
 }
 
@@ -1294,6 +1332,7 @@ func (d *Daemon) updateCacheExpiry(now time.Time) {
 
 func (d *Daemon) setUnenrolled() {
 	d.resolver.Update(nil)
+	d.resolver.SetServedDomains(nil)
 	d.mu.Lock()
 	d.status.Enrolled = false
 	d.status.Connected = false

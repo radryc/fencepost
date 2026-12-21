@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -196,6 +198,118 @@ func TestResolverUpdateAndTTL(t *testing.T) {
 	resp = parseResponse(t, r.Handle(makeQuery(t, 3, "guardian.strata.local.", dnsmessage.TypeA)))
 	if resp.header.RCode != dnsmessage.RCodeNameError {
 		t.Fatalf("stale DNS record still resolved: %+v", resp)
+	}
+}
+
+func TestResolverUpstreamForwarding(t *testing.T) {
+	upstreamAddr, hits := startFakeUpstream(t)
+	r := NewResolver()
+	r.Update(testNetmap())
+	r.SetUpstreams([]netip.AddrPort{netip.MustParseAddrPort(upstreamAddr)})
+	r.SetServedDomains([]string{"fp.internal", "strata.local", "strata.internal", "mesh.example.test"})
+
+	resp := parseResponse(t, r.Handle(makeQuery(t, 0x55, "example.com.", dnsmessage.TypeA)))
+	if resp.header.ID != 0x55 || resp.header.RCode != dnsmessage.RCodeSuccess || len(resp.answers) != 1 {
+		t.Fatalf("forwarded response = %+v", resp)
+	}
+	a, ok := resp.answers[0].Body.(*dnsmessage.AResource)
+	if !ok || net.IPv4(a.A[0], a.A[1], a.A[2], a.A[3]).String() != "203.0.113.5" {
+		t.Fatalf("forwarded answer = %#v", resp.answers[0].Body)
+	}
+	if got := hits(); got != 1 {
+		t.Fatalf("upstream hits = %d, want 1", got)
+	}
+
+	// Unknown names under served mesh domains stay local NXDOMAIN.
+	resp = parseResponse(t, r.Handle(makeQuery(t, 0x56, "missing.fp.internal.", dnsmessage.TypeA)))
+	if resp.header.RCode != dnsmessage.RCodeNameError || len(resp.answers) != 0 {
+		t.Fatalf("served missing response = %+v", resp)
+	}
+	resp = parseResponse(t, r.Handle(makeQuery(t, 0x57, "missing.strata.local.", dnsmessage.TypeA)))
+	if resp.header.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("served strata response = %+v", resp)
+	}
+	if got := hits(); got != 1 {
+		t.Fatalf("served-domain queries should not be forwarded; hits = %d", got)
+	}
+
+	// Known mesh names still resolve locally even with upstreams configured.
+	resp = parseResponse(t, r.Handle(makeQuery(t, 0x58, "server.fp.internal.", dnsmessage.TypeA)))
+	if resp.header.RCode != dnsmessage.RCodeSuccess || len(resp.answers) != 1 {
+		t.Fatalf("local name response = %+v", resp)
+	}
+	if got := hits(); got != 1 {
+		t.Fatalf("local query forwarded; hits = %d", got)
+	}
+
+	// Unreachable upstream returns SERVFAIL rather than an empty response.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := pc.LocalAddr().String()
+	_ = pc.Close()
+	r.upstreamTimeout = 100 * time.Millisecond
+	r.SetUpstreams([]netip.AddrPort{netip.MustParseAddrPort(deadAddr)})
+	resp = parseResponse(t, r.Handle(makeQuery(t, 0x59, "example.org.", dnsmessage.TypeA)))
+	if resp.header.RCode != dnsmessage.RCodeServerFailure {
+		t.Fatalf("unreachable upstream response = %+v", resp)
+	}
+}
+
+func startFakeUpstream(t *testing.T) (string, func() int) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	count := 0
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var p dnsmessage.Parser
+			hdr, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := p.Question()
+			if err != nil {
+				continue
+			}
+			mu.Lock()
+			count++
+			mu.Unlock()
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+				ID: hdr.ID, Response: true, RecursionAvailable: true, RCode: dnsmessage.RCodeSuccess,
+			})
+			_ = b.StartQuestions()
+			_ = b.Question(q)
+			_ = b.StartAnswers()
+			_ = b.AResource(dnsmessage.ResourceHeader{
+				Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60,
+			}, dnsmessage.AResource{A: [4]byte{203, 0, 113, 5}})
+			resp, err := b.Finish()
+			if err != nil {
+				continue
+			}
+			_, _ = pc.WriteTo(resp, from)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = pc.Close()
+		<-done
+	})
+	return pc.LocalAddr().String(), func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return count
 	}
 }
 
