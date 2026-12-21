@@ -90,6 +90,52 @@ func mustReusableKey(t *testing.T, st Store, tenantID, hash string, ephemeral bo
 	}
 }
 
+func TestMembersCRUD(t *testing.T) {
+	runStoreTests(t, func(t *testing.T, st Store) {
+		ctx := context.Background()
+		mustTenant(t, st, "acme", 2)
+		if members, err := st.ListMembers(ctx, "acme"); err != nil || len(members) != 0 {
+			t.Fatalf("ListMembers empty = %v, %v", members, err)
+		}
+		if _, err := st.ListMembers(ctx, "missing"); err == nil {
+			t.Fatal("expected missing tenant error")
+		}
+		added, err := st.PutMember(ctx, "acme", api.Member{UID: "u1", Email: "Alice@Example.com", Role: api.RoleTenantAdmin})
+		if err != nil {
+			t.Fatalf("PutMember: %v", err)
+		}
+		if added.TenantID != "acme" || added.AddedAt.IsZero() || added.Role != api.RoleTenantAdmin {
+			t.Fatalf("added member = %+v", added)
+		}
+		updated, err := st.PutMember(ctx, "acme", api.Member{UID: "u1", Email: "alice@example.com", Role: api.RoleMember})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !updated.AddedAt.Equal(added.AddedAt) {
+			t.Fatalf("AddedAt changed on update: %v -> %v", added.AddedAt, updated.AddedAt)
+		}
+		if updated.Role != api.RoleMember || updated.Email != "alice@example.com" {
+			t.Fatalf("updated member = %+v", updated)
+		}
+		got, err := st.GetMember(ctx, "acme", "u1")
+		if err != nil || got.Role != api.RoleMember {
+			t.Fatalf("GetMember = %+v, %v", got, err)
+		}
+		if _, err := st.PutMember(ctx, "acme", api.Member{UID: "", Role: api.RoleMember}); err == nil {
+			t.Fatal("expected empty UID rejection")
+		}
+		if err := st.DeleteMember(ctx, "acme", "u1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.DeleteMember(ctx, "acme", "u1"); err == nil {
+			t.Fatal("expected missing member delete error")
+		}
+		if _, err := st.GetMember(ctx, "acme", "u1"); err == nil {
+			t.Fatal("expected missing member error")
+		}
+	})
+}
+
 func nodeReq(tenantID, nodeID, machineKey, hash string, now time.Time) RegisterNodeRequest {
 	return RegisterNodeRequest{
 		TenantID:    tenantID,

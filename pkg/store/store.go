@@ -50,6 +50,12 @@ type Store interface {
 	UpdateTenant(ctx context.Context, id string, fn func(*api.Tenant) error) (*api.Tenant, error)
 	DeleteTenant(ctx context.Context, id string) error
 
+	// Tenant members / roles.
+	ListMembers(ctx context.Context, tenantID string) ([]api.Member, error)
+	GetMember(ctx context.Context, tenantID, uid string) (*api.Member, error)
+	PutMember(ctx context.Context, tenantID string, m api.Member) (*api.Member, error)
+	DeleteMember(ctx context.Context, tenantID, uid string) error
+
 	// Networks and policy.
 	GetNetwork(ctx context.Context, tenantID, networkID string) (*api.Network, error)
 	UpdateNetwork(ctx context.Context, tenantID, networkID string, fn func(*api.Network) error) (*api.Network, error)

@@ -70,6 +70,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/nodes", s.handleListNodes)
 	s.mux.HandleFunc("DELETE /v1/tenants/{tenantID}/nodes/{nodeID}", s.handleDeleteNode)
 
+	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/members", s.handleListMembers)
+	s.mux.HandleFunc("POST /v1/tenants/{tenantID}/members", s.handlePutMember)
+	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/members/{uid}", s.handleGetMember)
+	s.mux.HandleFunc("DELETE /v1/tenants/{tenantID}/members/{uid}", s.handleDeleteMember)
+
 	s.mux.HandleFunc("POST /v1/tenants/{tenantID}/invites", s.handleCreateInvite)
 	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/invites", s.handleListInvites)
 	s.mux.HandleFunc("DELETE /v1/tenants/{tenantID}/invites/{inviteID}", s.handleRevokeInvite)

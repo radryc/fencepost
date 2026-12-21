@@ -25,6 +25,12 @@ CREATE TABLE IF NOT EXISTS tenants (
 	id TEXT PRIMARY KEY,
 	data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS members (
+	tenant_id TEXT NOT NULL,
+	uid TEXT NOT NULL,
+	data TEXT NOT NULL,
+	PRIMARY KEY (tenant_id, uid)
+);
 CREATE TABLE IF NOT EXISTS networks (
 	tenant_id TEXT NOT NULL,
 	id TEXT NOT NULL,
@@ -548,13 +554,157 @@ func (s *SQLite) DeleteTenant(ctx context.Context, id string) error {
 		if t == nil {
 			return api.ErrNotFound("tenant")
 		}
-		for _, table := range []string{"networks", "nodes", "presences", "invites", "auth_keys", "snapshots", "dns_records"} {
+		for _, table := range []string{"networks", "nodes", "presences", "invites", "auth_keys", "snapshots", "dns_records", "members"} {
 			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE tenant_id = ?`, id); err != nil {
 				return err
 			}
 		}
 		_, err = tx.Exec(`DELETE FROM tenants WHERE id = ?`, id)
 		return err
+	})
+}
+
+// ListMembers lists tenant members ordered by UID.
+func (s *SQLite) ListMembers(ctx context.Context, tenantID string) ([]api.Member, error) {
+	out := []api.Member{}
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := loadTenantTx(tx, tenantID)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			return api.ErrNotFound("tenant")
+		}
+		rows, err := tx.Query(`SELECT data FROM members WHERE tenant_id = ?`, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				return err
+			}
+			var mem api.Member
+			if err := unmarshalRow(raw, &mem); err != nil {
+				return err
+			}
+			out = append(out, mem)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetMember loads one tenant membership.
+func (s *SQLite) GetMember(ctx context.Context, tenantID, uid string) (*api.Member, error) {
+	var out *api.Member
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := loadTenantTx(tx, tenantID)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			return api.ErrNotFound("tenant")
+		}
+		var raw string
+		err = tx.QueryRow(`SELECT data FROM members WHERE tenant_id = ? AND uid = ?`, tenantID, uid).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return api.ErrNotFound("member")
+		}
+		if err != nil {
+			return err
+		}
+		var mem api.Member
+		if err := unmarshalRow(raw, &mem); err != nil {
+			return err
+		}
+		out = &mem
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// PutMember upserts a tenant membership.
+func (s *SQLite) PutMember(ctx context.Context, tenantID string, mem api.Member) (*api.Member, error) {
+	if strings.TrimSpace(mem.UID) == "" {
+		return nil, api.ErrBadRequest("invalid_request", "member uid is required")
+	}
+	var out *api.Member
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := loadTenantTx(tx, tenantID)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			return api.ErrNotFound("tenant")
+		}
+		existingRaw := ""
+		err = tx.QueryRow(`SELECT data FROM members WHERE tenant_id = ? AND uid = ?`, tenantID, mem.UID).Scan(&existingRaw)
+		now := time.Now().UTC()
+		if err == nil {
+			var existing api.Member
+			if uerr := unmarshalRow(existingRaw, &existing); uerr == nil && !existing.AddedAt.IsZero() {
+				mem.AddedAt = existing.AddedAt
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		mem.TenantID = tenantID
+		if mem.AddedAt.IsZero() {
+			mem.AddedAt = now
+		}
+		mem.UpdatedAt = now
+		raw, err := marshalRow(mem)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO members (tenant_id, uid, data) VALUES (?, ?, ?)
+			ON CONFLICT(tenant_id, uid) DO UPDATE SET data = excluded.data`, tenantID, mem.UID, raw); err != nil {
+			return err
+		}
+		cp := mem
+		out = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DeleteMember removes a tenant membership.
+func (s *SQLite) DeleteMember(ctx context.Context, tenantID, uid string) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := loadTenantTx(tx, tenantID)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			return api.ErrNotFound("tenant")
+		}
+		res, err := tx.Exec(`DELETE FROM members WHERE tenant_id = ? AND uid = ?`, tenantID, uid)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return api.ErrNotFound("member")
+		}
+		return nil
 	})
 }
 

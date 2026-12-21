@@ -305,6 +305,23 @@ type UpdateTenantRequest struct {
 	Status       *string `json:"status,omitempty"`
 }
 
+// Member is a tenant-scoped user membership record.
+type Member struct {
+	UID       string    `json:"uid"`
+	TenantID  string    `json:"tenantId"`
+	Email     string    `json:"email,omitempty"`
+	Role      string    `json:"role"`
+	AddedAt   time.Time `json:"addedAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// UpsertMemberRequest adds or updates a tenant member and role.
+type UpsertMemberRequest struct {
+	UID   string `json:"uid,omitempty"`
+	Email string `json:"email,omitempty"`
+	Role  string `json:"role"`
+}
+
 // TenantWithNetwork is returned when a tenant is created.
 type TenantWithNetwork struct {
 	Tenant  *Tenant  `json:"tenant"`

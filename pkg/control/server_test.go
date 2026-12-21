@@ -554,6 +554,77 @@ func TestFullMeshLifecycle(t *testing.T) {
 	}
 }
 
+func TestMemberManagement(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	status, raw := h.admin(http.MethodPost, "/v1/admin/tenants", h.token, map[string]any{"slug": "team", "maxEndpoints": 2})
+	if status != http.StatusCreated {
+		t.Fatalf("create tenant = %d %s", status, raw)
+	}
+	status, raw = h.admin(http.MethodGet, "/v1/tenants/team/members", h.token, nil)
+	if status != 200 || !strings.Contains(string(raw), `"members":[]`) {
+		t.Fatalf("empty members = %d %s", status, raw)
+	}
+	status, raw = h.admin(http.MethodPost, "/v1/tenants/team/members", h.token, map[string]any{
+		"uid": "alice", "email": "alice@example.com", "role": "tenant_admin",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("add member = %d %s", status, raw)
+	}
+	var mem api.Member
+	if err := json.Unmarshal(raw, &mem); err != nil {
+		t.Fatal(err)
+	}
+	if mem.UID != "alice" || mem.TenantID != "team" || mem.Role != api.RoleTenantAdmin {
+		t.Fatalf("member = %+v", mem)
+	}
+	// Upsert updates role with 200 and preserves AddedAt.
+	status, raw = h.admin(http.MethodPost, "/v1/tenants/team/members", h.token, map[string]any{
+		"uid": "alice", "email": "alice@example.com", "role": "member",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("update member = %d %s", status, raw)
+	}
+	var mem2 api.Member
+	if err := json.Unmarshal(raw, &mem2); err != nil {
+		t.Fatal(err)
+	}
+	if mem2.Role != api.RoleMember || !mem2.AddedAt.Equal(mem.AddedAt) {
+		t.Fatalf("updated member = %+v", mem2)
+	}
+	status, raw = h.admin(http.MethodGet, "/v1/tenants/team/members/alice", h.token, nil)
+	if status != 200 || !strings.Contains(string(raw), `"uid":"alice"`) {
+		t.Fatalf("get member = %d %s", status, raw)
+	}
+	status, raw = h.admin(http.MethodPost, "/v1/tenants/team/members", h.token, map[string]any{
+		"uid": "bob", "role": "platform_admin",
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("invalid role = %d %s", status, raw)
+	}
+	status, raw = h.admin(http.MethodPost, "/v1/tenants/missing/members", h.token, map[string]any{
+		"uid": "bob", "role": "member",
+	})
+	if status != http.StatusNotFound {
+		t.Fatalf("missing tenant member = %d %s", status, raw)
+	}
+	status, raw = h.admin(http.MethodDelete, "/v1/tenants/team/members/alice", h.token, nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("delete member = %d %s", status, raw)
+	}
+	if status, _ := h.admin(http.MethodDelete, "/v1/tenants/team/members/alice", h.token, nil); status != http.StatusNotFound {
+		t.Fatalf("delete missing member = %d, want 404", status)
+	}
+	// Tenant deletion removes members as well.
+	if status, raw := h.admin(http.MethodPost, "/v1/tenants/team/members", h.token, map[string]any{"uid": "carol", "role": "member"}); status != http.StatusCreated {
+		t.Fatalf("re-add member = %d %s", status, raw)
+	}
+	if status, raw := h.admin(http.MethodDelete, "/v1/admin/tenants/team", h.token, nil); status != http.StatusNoContent {
+		t.Fatalf("delete tenant = %d %s", status, raw)
+	}
+	_ = ctx
+}
+
 func TestAuthKeyEnrollmentAndValidation(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t)

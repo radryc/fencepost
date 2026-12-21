@@ -298,6 +298,91 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": out})
 }
 
+func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	members, err := s.store.ListMembers(r.Context(), r.PathValue("tenantID"))
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	if members == nil {
+		members = []api.Member{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"members": members})
+}
+
+func (s *Server) handleGetMember(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	mem, err := s.store.GetMember(r.Context(), r.PathValue("tenantID"), r.PathValue("uid"))
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, mem)
+}
+
+func (s *Server) handlePutMember(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	raw, err := readBody(r, maxBodyBytes)
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	var req api.UpsertMemberRequest
+	if err := decodeJSON(raw, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	uid := strings.TrimSpace(req.UID)
+	email := strings.TrimSpace(req.Email)
+	if uid == "" && email != "" {
+		uid = strings.ToLower(email)
+	}
+	if uid == "" || len(uid) > 128 || strings.ContainsAny(uid, " \t\r\n/") {
+		writeError(w, api.ErrBadRequest("invalid_uid", "uid (or email) is required and must be at most 128 characters without whitespace or '/'"))
+		return
+	}
+	if len(email) > 254 {
+		writeError(w, api.ErrBadRequest("invalid_email", "email must be at most 254 characters"))
+		return
+	}
+	role := strings.TrimSpace(req.Role)
+	if !validRoles[role] {
+		writeError(w, api.ErrBadRequest("invalid_role", "role must be tenant_admin or member"))
+		return
+	}
+	tenantID := r.PathValue("tenantID")
+	_, existingErr := s.store.GetMember(r.Context(), tenantID, uid)
+	created := existingErr != nil
+	mem, err := s.store.PutMember(r.Context(), tenantID, api.Member{UID: uid, Email: email, Role: role})
+	if err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, mem)
+}
+
+func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	if err := s.store.DeleteMember(r.Context(), r.PathValue("tenantID"), r.PathValue("uid")); err != nil {
+		s.writeLogged(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	tenantID := r.PathValue("tenantID")
 	nodeID := r.PathValue("nodeID")

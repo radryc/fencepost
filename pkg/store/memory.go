@@ -38,6 +38,7 @@ type authKeyRecord struct {
 type Memory struct {
 	mu        sync.RWMutex
 	tenants   map[string]*api.Tenant
+	members   map[string]map[string]api.Member
 	networks  map[string]map[string]*api.Network
 	nodes     map[string]map[string]*api.Node
 	presences map[string]map[string]*api.Presence
@@ -52,6 +53,7 @@ type Memory struct {
 func NewMemory() *Memory {
 	return &Memory{
 		tenants:   make(map[string]*api.Tenant),
+		members:   make(map[string]map[string]api.Member),
 		networks:  make(map[string]map[string]*api.Network),
 		nodes:     make(map[string]map[string]*api.Node),
 		presences: make(map[string]map[string]*api.Presence),
@@ -148,6 +150,7 @@ func (m *Memory) DeleteTenant(_ context.Context, id string) error {
 		return api.ErrNotFound("tenant")
 	}
 	delete(m.tenants, id)
+	delete(m.members, id)
 	delete(m.networks, id)
 	delete(m.nodes, id)
 	delete(m.presences, id)
@@ -155,6 +158,72 @@ func (m *Memory) DeleteTenant(_ context.Context, id string) error {
 	delete(m.authKeys, id)
 	delete(m.snapshots, id)
 	delete(m.dns, id)
+	return nil
+}
+
+func (m *Memory) ListMembers(_ context.Context, tenantID string) ([]api.Member, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.tenants[tenantID]; !ok {
+		return nil, api.ErrNotFound("tenant")
+	}
+	out := make([]api.Member, 0, len(m.members[tenantID]))
+	for _, mem := range m.members[tenantID] {
+		out = append(out, mem)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })
+	return out, nil
+}
+
+func (m *Memory) GetMember(_ context.Context, tenantID, uid string) (*api.Member, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.tenants[tenantID]; !ok {
+		return nil, api.ErrNotFound("tenant")
+	}
+	mem, ok := m.members[tenantID][uid]
+	if !ok {
+		return nil, api.ErrNotFound("member")
+	}
+	cp := mem
+	return &cp, nil
+}
+
+func (m *Memory) PutMember(_ context.Context, tenantID string, mem api.Member) (*api.Member, error) {
+	if strings.TrimSpace(mem.UID) == "" {
+		return nil, api.ErrBadRequest("invalid_request", "member uid is required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.tenants[tenantID]; !ok {
+		return nil, api.ErrNotFound("tenant")
+	}
+	if m.members[tenantID] == nil {
+		m.members[tenantID] = make(map[string]api.Member)
+	}
+	mem.TenantID = tenantID
+	if existing, ok := m.members[tenantID][mem.UID]; ok && !existing.AddedAt.IsZero() {
+		mem.AddedAt = existing.AddedAt
+	}
+	if mem.AddedAt.IsZero() {
+		mem.AddedAt = time.Now().UTC()
+	}
+	mem.UpdatedAt = time.Now().UTC()
+	m.members[tenantID][mem.UID] = mem
+	cp := mem
+	return &cp, nil
+}
+
+func (m *Memory) DeleteMember(_ context.Context, tenantID, uid string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.tenants[tenantID]; !ok {
+		return api.ErrNotFound("tenant")
+	}
+	if _, ok := m.members[tenantID][uid]; !ok {
+		return api.ErrNotFound("member")
+	}
+	delete(m.members[tenantID], uid)
 	return nil
 }
 

@@ -133,6 +133,31 @@ func (a *AdminClient) DeleteNode(ctx context.Context, tenantID, nodeID string) e
 	return a.do(ctx, http.MethodDelete, "/v1/tenants/"+url.PathEscape(tenantID)+"/nodes/"+url.PathEscape(nodeID), nil, nil)
 }
 
+// ListMembers lists tenant memberships and roles.
+func (a *AdminClient) ListMembers(ctx context.Context, tenantID string) ([]api.Member, error) {
+	var out struct {
+		Members []api.Member `json:"members"`
+	}
+	if err := a.do(ctx, http.MethodGet, "/v1/tenants/"+url.PathEscape(tenantID)+"/members", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Members, nil
+}
+
+// PutMember adds or updates a tenant member and role.
+func (a *AdminClient) PutMember(ctx context.Context, tenantID string, req api.UpsertMemberRequest) (*api.Member, error) {
+	var out api.Member
+	if err := a.do(ctx, http.MethodPost, "/v1/tenants/"+url.PathEscape(tenantID)+"/members", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DeleteMember removes a tenant membership.
+func (a *AdminClient) DeleteMember(ctx context.Context, tenantID, uid string) error {
+	return a.do(ctx, http.MethodDelete, "/v1/tenants/"+url.PathEscape(tenantID)+"/members/"+url.PathEscape(uid), nil, nil)
+}
+
 // CreateInvite creates an invite token and returns its fencepost:// join link.
 func (a *AdminClient) CreateInvite(ctx context.Context, tenantID string, req api.CreateInviteRequest) (*api.InviteCreated, error) {
 	var out api.InviteCreated
