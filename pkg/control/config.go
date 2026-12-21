@@ -1,0 +1,229 @@
+package control
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/radryc/fencepost/pkg/api"
+	"github.com/radryc/fencepost/pkg/ipam"
+)
+
+// DefaultSTUNServers are the public 20-byte reflection endpoints used unless
+// the operator overrides them with --stun / FENCEPOST_STUN_SERVERS.
+var DefaultSTUNServers = []string{
+	"stun.cloudflare.com:3478",
+	"stun.l.google.com:19302",
+}
+
+// Config holds runtime-only control-plane configuration. Nothing here is
+// compiled in as environment-specific state.
+type Config struct {
+	ListenAddr           string
+	Domain               string
+	APIURL               string
+	ConsoleURL           string
+	AuthMode             string
+	AdminToken           string
+	DefaultMaxEndpoints  int
+	DefaultCIDR          string
+	DefaultMagicDNSIP    string
+	HeartbeatInterval    time.Duration
+	MaxOfflineCacheHours int
+	STUNServers          []string
+	MeshDomain           string
+	InviteTTL            time.Duration
+}
+
+// DefaultConfig returns baseline defaults before flags/env are applied.
+func DefaultConfig() Config {
+	return Config{
+		ListenAddr:           ":8080",
+		AuthMode:             "invite",
+		DefaultMaxEndpoints:  25,
+		DefaultCIDR:          api.DefaultCIDR,
+		DefaultMagicDNSIP:    api.DefaultMagicDNSIP,
+		HeartbeatInterval:    120 * time.Second,
+		MaxOfflineCacheHours: 24,
+		STUNServers:          append([]string(nil), DefaultSTUNServers...),
+		InviteTTL:            24 * time.Hour,
+	}
+}
+
+// ParseConfig parses CLI flags with FENCEPOST_* environment fallbacks. Flags
+// explicitly supplied on the command line override environment values.
+func ParseConfig(args []string, getenv func(string) string, errOut io.Writer) (Config, error) {
+	cfg := DefaultConfig()
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+
+	cfg.ListenAddr = envOr(getenv, "FENCEPOST_LISTEN", cfg.ListenAddr)
+	cfg.Domain = getenv("FENCEPOST_DOMAIN")
+	cfg.APIURL = getenv("FENCEPOST_API_URL")
+	cfg.ConsoleURL = getenv("FENCEPOST_CONSOLE_URL")
+	cfg.AuthMode = envOr(getenv, "FENCEPOST_AUTH_MODE", cfg.AuthMode)
+	cfg.AdminToken = getenv("FENCEPOST_ADMIN_TOKEN")
+	cfg.DefaultCIDR = envOr(getenv, "FENCEPOST_CIDR", cfg.DefaultCIDR)
+	cfg.DefaultMagicDNSIP = envOr(getenv, "FENCEPOST_MAGIC_DNS_IP", cfg.DefaultMagicDNSIP)
+	cfg.MeshDomain = getenv("FENCEPOST_MESH_DOMAIN")
+
+	var err error
+	if v := getenv("FENCEPOST_DEFAULT_MAX_ENDPOINTS"); v != "" {
+		if cfg.DefaultMaxEndpoints, err = strconv.Atoi(v); err != nil {
+			return cfg, fmt.Errorf("FENCEPOST_DEFAULT_MAX_ENDPOINTS: %w", err)
+		}
+	}
+	if v := getenv("FENCEPOST_HEARTBEAT_INTERVAL"); v != "" {
+		if cfg.HeartbeatInterval, err = parseDurationOrSeconds(v); err != nil {
+			return cfg, fmt.Errorf("FENCEPOST_HEARTBEAT_INTERVAL: %w", err)
+		}
+	}
+	if v := getenv("FENCEPOST_MAX_OFFLINE_CACHE_HOURS"); v != "" {
+		if cfg.MaxOfflineCacheHours, err = strconv.Atoi(v); err != nil {
+			return cfg, fmt.Errorf("FENCEPOST_MAX_OFFLINE_CACHE_HOURS: %w", err)
+		}
+	}
+	if v := getenv("FENCEPOST_STUN_SERVERS"); v != "" {
+		cfg.STUNServers = splitList(v)
+	}
+	if v := getenv("FENCEPOST_INVITE_TTL"); v != "" {
+		if cfg.InviteTTL, err = parseDurationOrSeconds(v); err != nil {
+			return cfg, fmt.Errorf("FENCEPOST_INVITE_TTL: %w", err)
+		}
+	}
+
+	fs := flag.NewFlagSet("fencepost-control", flag.ContinueOnError)
+	if errOut != nil {
+		fs.SetOutput(errOut)
+	}
+	stunFlag := strings.Join(cfg.STUNServers, ",")
+	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTPS/HTTP listen address (env FENCEPOST_LISTEN)")
+	fs.StringVar(&cfg.Domain, "domain", cfg.Domain, "public console/control domain, e.g. vpn.example.com (env FENCEPOST_DOMAIN)")
+	fs.StringVar(&cfg.APIURL, "api-url", cfg.APIURL, "public API base URL returned by /.well-known/fencepost (env FENCEPOST_API_URL)")
+	fs.StringVar(&cfg.ConsoleURL, "console-url", cfg.ConsoleURL, "public web console URL returned by /.well-known/fencepost (env FENCEPOST_CONSOLE_URL)")
+	fs.StringVar(&cfg.AuthMode, "auth-mode", cfg.AuthMode, "authentication mode (invite) (env FENCEPOST_AUTH_MODE)")
+	fs.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "platform admin bearer token (env FENCEPOST_ADMIN_TOKEN)")
+	fs.IntVar(&cfg.DefaultMaxEndpoints, "default-max-endpoints", cfg.DefaultMaxEndpoints, "default tenant endpoint quota; -1 unlimited (env FENCEPOST_DEFAULT_MAX_ENDPOINTS)")
+	fs.StringVar(&cfg.DefaultCIDR, "cidr", cfg.DefaultCIDR, "default mesh IPv4 CIDR for new tenants (env FENCEPOST_CIDR)")
+	fs.StringVar(&cfg.DefaultMagicDNSIP, "magic-dns-ip", cfg.DefaultMagicDNSIP, "reserved embedded MagicDNS IP (env FENCEPOST_MAGIC_DNS_IP)")
+	fs.Var(&durationValue{dst: &cfg.HeartbeatInterval}, "heartbeat-interval", "idle heartbeat interval, e.g. 120s (env FENCEPOST_HEARTBEAT_INTERVAL)")
+	fs.IntVar(&cfg.MaxOfflineCacheHours, "max-offline-cache-hours", cfg.MaxOfflineCacheHours, "default offline netmap cache lifetime in hours (env FENCEPOST_MAX_OFFLINE_CACHE_HOURS)")
+	fs.StringVar(&stunFlag, "stun", stunFlag, "comma-separated STUN servers returned by discovery (env FENCEPOST_STUN_SERVERS)")
+	fs.StringVar(&cfg.MeshDomain, "mesh-domain", cfg.MeshDomain, "optional public mesh DNS suffix (env FENCEPOST_MESH_DOMAIN)")
+	fs.Var(&durationValue{dst: &cfg.InviteTTL}, "invite-ttl", "default invite/auth-key lifetime (env FENCEPOST_INVITE_TTL)")
+	if err := fs.Parse(args); err != nil {
+		return cfg, err
+	}
+	cfg.STUNServers = splitList(stunFlag)
+
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+// Validate checks configuration invariants without contacting any backend.
+func (c *Config) Validate() error {
+	c.ListenAddr = strings.TrimSpace(c.ListenAddr)
+	if c.ListenAddr == "" {
+		return fmt.Errorf("--listen must not be empty")
+	}
+	c.APIURL = strings.TrimRight(strings.TrimSpace(c.APIURL), "/")
+	c.ConsoleURL = strings.TrimRight(strings.TrimSpace(c.ConsoleURL), "/")
+	c.Domain = strings.TrimSpace(c.Domain)
+	c.MeshDomain = strings.TrimSpace(c.MeshDomain)
+	if c.AuthMode == "" {
+		c.AuthMode = "invite"
+	}
+	if c.AuthMode != "invite" {
+		return fmt.Errorf("--auth-mode=%q is not implemented in this build (supported: invite)", c.AuthMode)
+	}
+	if c.DefaultMaxEndpoints < -1 {
+		return fmt.Errorf("--default-max-endpoints must be >= -1")
+	}
+	if c.MaxOfflineCacheHours < 1 || c.MaxOfflineCacheHours > 168 {
+		return fmt.Errorf("--max-offline-cache-hours must be between 1 and 168")
+	}
+	if c.HeartbeatInterval < 10*time.Second || c.HeartbeatInterval > 10*time.Minute {
+		return fmt.Errorf("--heartbeat-interval must be between 10s and 10m")
+	}
+	if c.InviteTTL < 5*time.Minute || c.InviteTTL > 7*24*time.Hour {
+		return fmt.Errorf("--invite-ttl must be between 5m and 168h")
+	}
+	if len(c.STUNServers) == 0 {
+		return fmt.Errorf("at least one STUN server is required")
+	}
+	for _, s := range c.STUNServers {
+		if _, _, err := net.SplitHostPort(s); err != nil {
+			return fmt.Errorf("invalid STUN server %q: %w", s, err)
+		}
+	}
+	alloc, err := ipam.New(c.DefaultCIDR, c.DefaultMagicDNSIP)
+	if err != nil {
+		return fmt.Errorf("--cidr/--magic-dns-ip: %w", err)
+	}
+	dnsIP, err := netip.ParseAddr(c.DefaultMagicDNSIP)
+	if err != nil || !dnsIP.Is4() {
+		return fmt.Errorf("--magic-dns-ip %q must be an IPv4 address", c.DefaultMagicDNSIP)
+	}
+	if !alloc.Contains(dnsIP) {
+		return fmt.Errorf("--magic-dns-ip %s must lie inside --cidr %s", c.DefaultMagicDNSIP, c.DefaultCIDR)
+	}
+	return nil
+}
+
+func envOr(getenv func(string) string, key, def string) string {
+	if v := getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func splitList(v string) []string {
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func parseDurationOrSeconds(v string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if n, err := strconv.Atoi(v); err == nil {
+		return time.Duration(n) * time.Second, nil
+	}
+	return time.ParseDuration(v)
+}
+
+type durationValue struct {
+	dst *time.Duration
+}
+
+func (d *durationValue) String() string {
+	if d == nil || d.dst == nil {
+		return ""
+	}
+	return d.dst.String()
+}
+
+func (d *durationValue) Set(v string) error {
+	parsed, err := parseDurationOrSeconds(v)
+	if err != nil {
+		return err
+	}
+	*d.dst = parsed
+	return nil
+}

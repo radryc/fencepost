@@ -1,0 +1,78 @@
+package control
+
+import (
+	"bytes"
+	"errors"
+	"flag"
+	"strings"
+	"testing"
+	"time"
+)
+
+func envMap(m map[string]string) func(string) string {
+	return func(k string) string { return m[k] }
+}
+
+func TestDefaultConfigValid(t *testing.T) {
+	cfg := DefaultConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("DefaultConfig should validate: %v", err)
+	}
+	if cfg.AuthMode != "invite" || cfg.HeartbeatInterval != 120*time.Second || cfg.DefaultMaxEndpoints != 25 {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+}
+
+func TestParseConfigEnvAndFlags(t *testing.T) {
+	var errBuf bytes.Buffer
+	env := envMap(map[string]string{
+		"FENCEPOST_HEARTBEAT_INTERVAL":    "90",
+		"FENCEPOST_DEFAULT_MAX_ENDPOINTS": "7",
+		"FENCEPOST_STUN_SERVERS":          "stun.example.test:3478, stun2.example.test:3479",
+		"FENCEPOST_ADMIN_TOKEN":           "env-token",
+	})
+	cfg, err := ParseConfig([]string{"--admin-token", "flag-token", "--listen", "127.0.0.1:9999"}, env, &errBuf)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if cfg.HeartbeatInterval != 90*time.Second {
+		t.Fatalf("heartbeat = %s, want 90s", cfg.HeartbeatInterval)
+	}
+	if cfg.DefaultMaxEndpoints != 7 {
+		t.Fatalf("default max endpoints = %d, want 7", cfg.DefaultMaxEndpoints)
+	}
+	if len(cfg.STUNServers) != 2 || cfg.STUNServers[0] != "stun.example.test:3478" {
+		t.Fatalf("STUN servers = %v", cfg.STUNServers)
+	}
+	if cfg.AdminToken != "flag-token" {
+		t.Fatalf("admin token = %q, want flag to override env", cfg.AdminToken)
+	}
+	if cfg.ListenAddr != "127.0.0.1:9999" {
+		t.Fatalf("listen = %q", cfg.ListenAddr)
+	}
+}
+
+func TestParseConfigValidationAndHelp(t *testing.T) {
+	var errBuf bytes.Buffer
+	if _, err := ParseConfig([]string{"--auth-mode", "firebase"}, envMap(nil), &errBuf); err == nil || !strings.Contains(err.Error(), "not implemented") {
+		t.Fatalf("firebase auth-mode error = %v, want not implemented", err)
+	}
+	if _, err := ParseConfig([]string{"--cidr", "100.121.0.0/16"}, envMap(nil), &errBuf); err == nil {
+		t.Fatal("expected default magic DNS IP outside custom CIDR to be rejected")
+	}
+	if _, err := ParseConfig([]string{"--cidr", "100.121.0.0/16", "--magic-dns-ip", "100.121.0.53"}, envMap(nil), &errBuf); err != nil {
+		t.Fatalf("matching cidr/magic pair rejected: %v", err)
+	}
+	if _, err := ParseConfig([]string{"--heartbeat-interval", "1s"}, envMap(nil), &errBuf); err == nil {
+		t.Fatal("expected too-short heartbeat to be rejected")
+	}
+	if _, err := ParseConfig([]string{"--stun", ""}, envMap(nil), &errBuf); err == nil {
+		t.Fatal("expected empty STUN list to be rejected")
+	}
+	if _, err := ParseConfig([]string{"--help"}, envMap(nil), &errBuf); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("--help error = %v, want flag.ErrHelp", err)
+	}
+	if _, err := ParseConfig(nil, envMap(map[string]string{"FENCEPOST_DEFAULT_MAX_ENDPOINTS": "abc"}), &errBuf); err == nil {
+		t.Fatal("expected invalid env int to fail")
+	}
+}

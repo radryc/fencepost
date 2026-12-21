@@ -1,0 +1,294 @@
+package control
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/radryc/fencepost/pkg/api"
+	"github.com/radryc/fencepost/pkg/auth"
+	"github.com/radryc/fencepost/pkg/store"
+)
+
+const (
+	maxBodyBytes       = 1 << 20 // 1 MiB
+	maxPolicyBytes     = 256 << 10
+	punchRatePerMinute = 30
+)
+
+// Server is the stateless Fencepost control-plane HTTP handler.
+type Server struct {
+	cfg     Config
+	store   store.Store
+	mux     *http.ServeMux
+	logger  *slog.Logger
+	now     func() time.Time
+	punchMu sync.Mutex
+	punch   map[string][]time.Time
+}
+
+// NewServer wires all control-plane routes onto st.
+func NewServer(cfg Config, st store.Store) *Server {
+	s := &Server{
+		cfg:    cfg,
+		store:  st,
+		mux:    http.NewServeMux(),
+		logger: slog.Default(),
+		now:    func() time.Time { return time.Now().UTC() },
+		punch:  make(map[string][]time.Time),
+	}
+	s.routes()
+	return s
+}
+
+// SetLogger overrides the logger used for server-side diagnostics.
+func (s *Server) SetLogger(l *slog.Logger) {
+	if l != nil {
+		s.logger = l
+	}
+}
+
+func (s *Server) routes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("GET /.well-known/fencepost", s.handleWellKnown)
+
+	// Platform admin: tenants.
+	s.mux.HandleFunc("POST /v1/admin/tenants", s.handleCreateTenant)
+	s.mux.HandleFunc("GET /v1/admin/tenants", s.handleListTenants)
+	s.mux.HandleFunc("PATCH /v1/admin/tenants/{tenantID}", s.handleUpdateTenant)
+	s.mux.HandleFunc("DELETE /v1/admin/tenants/{tenantID}", s.handleDeleteTenant)
+
+	// Tenant-scoped management.
+	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/quota", s.handleQuota)
+	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/nodes", s.handleListNodes)
+	s.mux.HandleFunc("DELETE /v1/tenants/{tenantID}/nodes/{nodeID}", s.handleDeleteNode)
+
+	s.mux.HandleFunc("POST /v1/tenants/{tenantID}/invites", s.handleCreateInvite)
+	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/invites", s.handleListInvites)
+	s.mux.HandleFunc("DELETE /v1/tenants/{tenantID}/invites/{inviteID}", s.handleRevokeInvite)
+
+	s.mux.HandleFunc("POST /v1/tenants/{tenantID}/auth-keys", s.handleCreateAuthKey)
+	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/auth-keys", s.handleListAuthKeys)
+	s.mux.HandleFunc("DELETE /v1/tenants/{tenantID}/auth-keys/{keyID}", s.handleRevokeAuthKey)
+
+	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/networks/{networkID}/policy", s.handleGetPolicy)
+	s.mux.HandleFunc("PUT /v1/tenants/{tenantID}/networks/{networkID}/policy", s.handlePutPolicy)
+
+	// Enrollment and node-authenticated endpoints.
+	s.mux.HandleFunc("POST /v1/nodes/register", s.handleRegister)
+	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/nodes/{nodeID}/map", s.handleMap)
+	s.mux.HandleFunc("POST /v1/tenants/{tenantID}/nodes/{nodeID}/heartbeat", s.handleHeartbeat)
+	s.mux.HandleFunc("POST /v1/tenants/{tenantID}/nodes/{nodeID}/endpoints", s.handleEndpoints)
+	s.mux.HandleFunc("POST /v1/tenants/{tenantID}/nodes/{nodeID}/punch", s.handlePunch)
+}
+
+// ServeHTTP implements http.Handler with panic recovery and basic headers.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.logger.Error("panic serving request", "method", r.Method, "path", r.URL.Path, "panic", rec)
+			writeError(w, api.NewError(http.StatusInternalServerError, "internal_error", "internal server error"))
+		}
+	}()
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	s.mux.ServeHTTP(w, r)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if v == nil {
+		return
+	}
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func writeError(w http.ResponseWriter, err error) {
+	var apiErr *api.Error
+	if errors.As(err, &apiErr) {
+		if apiErr.Status == 0 {
+			apiErr.Status = http.StatusInternalServerError
+		}
+		writeJSON(w, apiErr.Status, apiErr)
+		return
+	}
+	writeJSON(w, http.StatusInternalServerError, api.NewError(http.StatusInternalServerError, "internal_error", "internal server error"))
+}
+
+func (s *Server) writeLogged(w http.ResponseWriter, err error) {
+	var apiErr *api.Error
+	if errors.As(err, &apiErr) && apiErr.Status >= 500 {
+		s.logger.Error("request failed", "code", apiErr.Code, "message", apiErr.Message)
+	} else if !errors.As(err, &apiErr) {
+		s.logger.Error("request failed", "error", err)
+	}
+	writeError(w, err)
+}
+
+func readBody(r *http.Request, limit int64) ([]byte, error) {
+	if r.Body == nil {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return nil, api.ErrBadRequest("invalid_body", "could not read request body")
+	}
+	if int64(len(raw)) > limit {
+		return nil, api.NewError(http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds %d bytes", limit)
+	}
+	return raw, nil
+}
+
+func decodeJSON(raw []byte, dst any) error {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return api.ErrBadRequest("invalid_json", "request body is required")
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return api.ErrBadRequest("invalid_json", "invalid JSON body: %v", err)
+	}
+	return nil
+}
+
+func decodeOptionalJSON(raw []byte, dst any) error {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return api.ErrBadRequest("invalid_json", "invalid JSON body: %v", err)
+	}
+	return nil
+}
+
+func (s *Server) requestBaseURL(r *http.Request) string {
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if proto == "" {
+		if r.TLS != nil {
+			proto = "https"
+		} else {
+			proto = "http"
+		}
+	}
+	host := r.Header.Get("X-Forwarded-Host")
+	if host == "" {
+		host = r.Host
+	}
+	return proto + "://" + host
+}
+
+func (s *Server) adminAuthorized(r *http.Request) bool {
+	if s.cfg.AdminToken == "" {
+		return false
+	}
+	h := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+		return false
+	}
+	tok := strings.TrimSpace(h[len(prefix):])
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AdminToken)) == 1
+}
+
+func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if s.cfg.AdminToken == "" {
+		writeError(w, api.ErrForbidden("admin_api_disabled", "admin API is disabled; set --admin-token or FENCEPOST_ADMIN_TOKEN at startup"))
+		return false
+	}
+	if !s.adminAuthorized(r) {
+		writeError(w, api.ErrUnauthorized("unauthorized", "a valid platform admin bearer token is required"))
+		return false
+	}
+	return true
+}
+
+// authenticateNode verifies the canonical Ed25519 MachineKey request
+// signature for the caller named in X-FP-Node-ID. The node must belong to the
+// {tenantID} path segment.
+func (s *Server) authenticateNode(r *http.Request, body []byte) (*api.Node, error) {
+	nodeID := r.Header.Get(auth.HeaderNodeID)
+	timestamp := r.Header.Get(auth.HeaderTimestamp)
+	nonce := r.Header.Get(auth.HeaderNonce)
+	signature := r.Header.Get(auth.HeaderSignature)
+	if nodeID == "" || timestamp == "" || nonce == "" || signature == "" {
+		return nil, api.ErrUnauthorized("missing_signature_headers", "MachineKey signature headers are required")
+	}
+	if len(nonce) < 16 || len(nonce) > 128 {
+		return nil, api.ErrUnauthorized("invalid_nonce", "nonce must be between 16 and 128 characters")
+	}
+	now := s.now()
+	if err := auth.CheckTimestamp(timestamp, now); err != nil {
+		return nil, api.ErrUnauthorized("invalid_timestamp", "%s", err.Error())
+	}
+	tenantID := r.PathValue("tenantID")
+	node, err := s.store.GetNode(r.Context(), tenantID, nodeID)
+	if err != nil {
+		var apiErr *api.Error
+		if errors.As(err, &apiErr) && apiErr.Code == "not_found" {
+			return nil, &api.Error{Status: http.StatusUnauthorized, Code: "node_not_found", Message: "node is not registered in this tenant", Revoked: true}
+		}
+		return nil, err
+	}
+	if err := auth.Verify(node.MachineKey, r.Method, r.URL.Path, r.URL.RawQuery, timestamp, nonce, signature, body); err != nil {
+		return nil, api.ErrUnauthorized("invalid_signature", "MachineKey signature verification failed")
+	}
+	fresh, err := s.store.UseNonce(r.Context(), nodeID, nonce, now.Add(2*auth.ClockSkew))
+	if err != nil {
+		return nil, err
+	}
+	if !fresh {
+		return nil, api.ErrUnauthorized("replayed_nonce", "request nonce was already used")
+	}
+	return node, nil
+}
+
+// authenticateSelf authenticates a signed request whose caller is the node ID
+// in the path. Punch targets another node, so it uses authenticateNode.
+func (s *Server) authenticateSelf(r *http.Request, body []byte) (*api.Node, error) {
+	node, err := s.authenticateNode(r, body)
+	if err != nil {
+		return nil, err
+	}
+	if node.ID != r.PathValue("nodeID") {
+		return nil, api.ErrForbidden("node_mismatch", "signed node identity does not match the path node id")
+	}
+	return node, nil
+}
+
+func (s *Server) allowPunch(nodeID string, now time.Time) bool {
+	s.punchMu.Lock()
+	defer s.punchMu.Unlock()
+	cutoff := now.Add(-time.Minute)
+	hits := s.punch[nodeID]
+	kept := hits[:0]
+	for _, t := range hits {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= punchRatePerMinute {
+		s.punch[nodeID] = kept
+		return false
+	}
+	kept = append(kept, now)
+	s.punch[nodeID] = kept
+	if len(s.punch) > 10000 {
+		for id, list := range s.punch {
+			if len(list) == 0 || !list[len(list)-1].After(cutoff) {
+				delete(s.punch, id)
+			}
+		}
+	}
+	return true
+}
+
+func formatETagHeader(etag string) string {
+	return fmt.Sprintf("%q", etag)
+}
