@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fencepost Console</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <strong>Fencepost</strong>
+      <span id="config-summary" class="muted">loading runtime config…</span>
+    </div>
+    <div class="auth-box">
+      <label for="admin-token">Admin token</label>
+      <input id="admin-token" type="password" autocomplete="off" placeholder="FENCEPOST_ADMIN_TOKEN">
+      <button id="save-token" type="button">Connect</button>
+      <button id="disconnect" type="button" class="secondary">Disconnect</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="message" class="message hidden" role="status"></div>
+    <section id="login-view" class="card">
+      <h1>Connect to Fencepost</h1>
+      <p>Enter the platform admin token configured on <code>fencepost-control</code>. Browser OIDC login is planned; this console works with the self-hosted admin token today.</p>
+      <p class="muted">Runtime configuration is loaded from <code>/config.json</code> (API URL and auth mode).</p>
+    </section>
+
+    <section id="app-view" class="hidden">
+      <nav id="tenant-bar" class="tenant-bar"></nav>
+      <section id="content"></section>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>
