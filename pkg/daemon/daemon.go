@@ -21,6 +21,7 @@ import (
 	"github.com/radryc/fencepost/pkg/keys"
 	"github.com/radryc/fencepost/pkg/magicdns"
 	"github.com/radryc/fencepost/pkg/version"
+	"github.com/radryc/fencepost/pkg/wgengine"
 )
 
 // DataPlaneInactive is reported until the TUN/WireGuard data plane lands.
@@ -28,14 +29,21 @@ const DataPlaneInactive = "inactive (TUN/WireGuard data plane is not implemented
 
 // Options configures a Daemon instance.
 type Options struct {
-	StateDir           string
-	SocketPath         string
-	DNSListen          string // host:port; "" / "off" / "disabled" disables MagicDNS
-	HeartbeatInterval  time.Duration
-	MapRefreshInterval time.Duration
-	PollInterval       time.Duration
-	Logger             *slog.Logger
-	Now                func() time.Time
+	StateDir             string
+	SocketPath           string
+	DNSListen            string // host:port; "" / "off" / "disabled" disables MagicDNS
+	DiscoListen          string // UDP host:port for MagicSock/STUN/Disco; "" / "off" disables
+	STUNServers          []string
+	DiscoRefreshInterval time.Duration
+	EndpointDebounce     time.Duration
+	DiscoProbeTimeout    time.Duration
+	FastPollInterval     time.Duration
+	PunchLeadTime        time.Duration
+	HeartbeatInterval    time.Duration
+	MapRefreshInterval   time.Duration
+	PollInterval         time.Duration
+	Logger               *slog.Logger
+	Now                  func() time.Time
 }
 
 // Daemon owns the background sync loop, MagicDNS resolver, and IPC server.
@@ -51,6 +59,16 @@ type Daemon struct {
 	status   api.DaemonStatus
 	events   []api.DaemonEvent
 	eventSeq uint64
+
+	bgCtx                  context.Context
+	netmap                 *api.Netmap
+	fastPollUntil          time.Time
+	lastPublishedEndpoints []string
+	endpointUpdateCh       chan struct{}
+
+	meshMu     sync.Mutex
+	mesh       *wgengine.MagicSock
+	meshNodeID string
 }
 
 const maxRecentEvents = 64
@@ -67,6 +85,27 @@ func New(opts Options) (*Daemon, error) {
 		dnsListen = ""
 	}
 	opts.DNSListen = dnsListen
+	discoListen := strings.TrimSpace(opts.DiscoListen)
+	switch strings.ToLower(discoListen) {
+	case "", "off", "disabled", "none":
+		discoListen = ""
+	}
+	opts.DiscoListen = discoListen
+	if opts.DiscoRefreshInterval <= 0 {
+		opts.DiscoRefreshInterval = 5 * time.Minute
+	}
+	if opts.EndpointDebounce <= 0 {
+		opts.EndpointDebounce = 5 * time.Second
+	}
+	if opts.DiscoProbeTimeout <= 0 {
+		opts.DiscoProbeTimeout = 2 * time.Second
+	}
+	if opts.FastPollInterval <= 0 {
+		opts.FastPollInterval = 2 * time.Second
+	}
+	if opts.PunchLeadTime <= 0 {
+		opts.PunchLeadTime = time.Second
+	}
 	if opts.MapRefreshInterval <= 0 {
 		opts.MapRefreshInterval = 5 * time.Minute
 	}
@@ -81,11 +120,13 @@ func New(opts Options) (*Daemon, error) {
 		now = func() time.Time { return time.Now().UTC() }
 	}
 	d := &Daemon{
-		opts:     opts,
-		paths:    client.Paths(opts.StateDir),
-		resolver: magicdns.NewResolver(),
-		log:      opts.Logger,
-		now:      now,
+		opts:             opts,
+		paths:            client.Paths(opts.StateDir),
+		resolver:         magicdns.NewResolver(),
+		log:              opts.Logger,
+		now:              now,
+		bgCtx:            context.Background(),
+		endpointUpdateCh: make(chan struct{}, 1),
 		status: api.DaemonStatus{
 			Version:   version.Version,
 			DataPlane: DataPlaneInactive,
@@ -113,7 +154,6 @@ func (d *Daemon) Resolver() *magicdns.Resolver { return d.resolver }
 // Status returns a copy of the daemon's current status.
 func (d *Daemon) Status() api.DaemonStatus {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
 	st := d.status
 	if d.status.PeerList != nil {
 		st.PeerList = make([]api.DaemonPeer, len(d.status.PeerList))
@@ -132,6 +172,30 @@ func (d *Daemon) Status() api.DaemonStatus {
 		t := *d.status.LastSync
 		st.LastSync = &t
 	}
+	st.FastPolling = d.now().Before(d.fastPollUntil)
+	d.mu.RUnlock()
+
+	if mesh := d.meshPtr(); mesh != nil {
+		st.MeshRunning = true
+		st.DiscoListenAddr = mesh.LocalAddr().String()
+		st.Endpoints = mesh.Endpoints()
+		if refl := mesh.ReflexiveEndpoint(); refl.IsValid() {
+			st.ReflexiveEndpoint = refl.String()
+		}
+		st.NATMapping = string(mesh.MappingBehavior())
+		paths := mesh.Paths()
+		for i := range st.PeerList {
+			if p, ok := paths[st.PeerList[i].ID]; ok {
+				st.PeerList[i].Path = p.Type
+				st.PeerList[i].PathEndpoint = p.Endpoint
+				st.PeerList[i].RTTMs = p.RTTMs
+				if !p.LastProbe.IsZero() {
+					t := p.LastProbe
+					st.PeerList[i].LastProbe = &t
+				}
+			}
+		}
+	}
 	return st
 }
 
@@ -141,6 +205,10 @@ func (d *Daemon) Status() api.DaemonStatus {
 func (d *Daemon) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	d.mu.Lock()
+	d.bgCtx = runCtx
+	d.mu.Unlock()
+	defer d.closeMesh()
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 1)
@@ -181,6 +249,17 @@ func (d *Daemon) Run(ctx context.Context) error {
 			cancel()
 			wg.Wait()
 			return err
+		case <-d.endpointUpdateCh:
+			timer.Stop()
+			puCtx, puCancel := context.WithTimeout(runCtx, 20*time.Second)
+			if err := d.publishCurrentEndpoints(puCtx); err != nil {
+				d.log.Debug("endpoint publish failed", "error", d.formatError(err))
+			} else {
+				if err := d.refresh(puCtx, false); err != nil {
+					d.log.Debug("post-endpoint refresh failed", "error", d.formatError(err))
+				}
+			}
+			puCancel()
 		case <-timer.C:
 			tickCtx, tickCancel := context.WithTimeout(runCtx, 20*time.Second)
 			if err := d.refresh(tickCtx, false); err != nil {
@@ -196,9 +275,13 @@ func (d *Daemon) waitInterval() time.Duration {
 	enrolled := d.status.Enrolled
 	revoked := d.status.Revoked
 	hbSec := d.status.HeartbeatIntervalSeconds
+	fast := d.now().Before(d.fastPollUntil)
 	d.mu.RUnlock()
 	if !enrolled || revoked {
 		return d.opts.PollInterval
+	}
+	if fast {
+		return d.opts.FastPollInterval
 	}
 	interval := d.opts.HeartbeatInterval
 	if interval <= 0 {
@@ -303,8 +386,322 @@ func (d *Daemon) eventsSince(since uint64) ([]api.DaemonEvent, uint64) {
 	return out, d.eventSeq
 }
 
+// PingResult is the result of an IPC ping request.
+type PingResult struct {
+	PeerID    string
+	State     wgengine.PathState
+	Initiated bool
+}
+
+func (d *Daemon) meshPtr() *wgengine.MagicSock {
+	d.meshMu.Lock()
+	defer d.meshMu.Unlock()
+	return d.mesh
+}
+
+func (d *Daemon) closeMesh() {
+	d.meshMu.Lock()
+	m := d.mesh
+	d.mesh = nil
+	d.meshNodeID = ""
+	d.meshMu.Unlock()
+	if m != nil {
+		_ = m.Close()
+	}
+}
+
+func (d *Daemon) backgroundContext() context.Context {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.bgCtx != nil {
+		return d.bgCtx
+	}
+	return context.Background()
+}
+
+func (d *Daemon) getNetmap() *api.Netmap {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.netmap
+}
+
+func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MagicSock, error) {
+	if d.opts.DiscoListen == "" {
+		return nil, nil
+	}
+	d.meshMu.Lock()
+	defer d.meshMu.Unlock()
+	if d.mesh != nil && d.meshNodeID == id.NodeID {
+		return d.mesh, nil
+	}
+	if d.mesh != nil {
+		_ = d.mesh.Close()
+		d.mesh = nil
+		d.meshNodeID = ""
+	}
+	m, err := wgengine.New(wgengine.Config{
+		NodeID:           id.NodeID,
+		DiscoKey:         id.DiscoKey(),
+		ListenAddr:       d.opts.DiscoListen,
+		STUNServers:      append([]string(nil), d.opts.STUNServers...),
+		RefreshInterval:  d.opts.DiscoRefreshInterval,
+		DebounceInterval: d.opts.EndpointDebounce,
+		ProbeTimeout:     d.opts.DiscoProbeTimeout,
+		Logger:           d.log,
+		Now:              d.now,
+		OnUpdate: func() {
+			select {
+			case d.endpointUpdateCh <- struct{}{}:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := m.Start(d.backgroundContext()); err != nil {
+		_ = m.Close()
+		return nil, err
+	}
+	m.UpdateNetmap(d.getNetmap())
+	d.mesh = m
+	d.meshNodeID = id.NodeID
+	d.mu.Lock()
+	d.lastPublishedEndpoints = nil
+	d.mu.Unlock()
+	return m, nil
+}
+
+func (d *Daemon) publishEndpoints(ctx context.Context, cl *client.Client, cfg *client.Config, mesh *wgengine.MagicSock) error {
+	if mesh == nil {
+		return nil
+	}
+	eps := mesh.Endpoints()
+	if len(eps) == 0 {
+		return nil
+	}
+	d.mu.RLock()
+	last := append([]string(nil), d.lastPublishedEndpoints...)
+	d.mu.RUnlock()
+	if equalStringSlices(last, eps) {
+		return nil
+	}
+	if _, err := cl.UpdateEndpoints(ctx, cfg.TenantID, cfg.NodeID, eps); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.lastPublishedEndpoints = append([]string(nil), eps...)
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *Daemon) publishCurrentEndpoints(ctx context.Context) error {
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+	mesh := d.meshPtr()
+	if mesh == nil {
+		return nil
+	}
+	cfg, err := client.LoadConfig(d.paths.ConfigPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if cfg == nil || !cfg.Enrolled || cfg.ControlURL == "" || cfg.TenantID == "" || cfg.NodeID == "" {
+		return nil
+	}
+	id, err := keys.Load(d.paths.KeysPath)
+	if err != nil {
+		return err
+	}
+	cl := client.New(cfg.ControlURL, id)
+	return d.publishEndpoints(ctx, cl, cfg, mesh)
+}
+
+// Ping directly probes a peer over Disco. When no direct path responds it
+// initiates the two-phase control-plane punch rendezvous and returns
+// Initiated=true; the daemon then fast-polls heartbeats until the ack arrives.
+func (d *Daemon) Ping(ctx context.Context, target string) (*PingResult, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return nil, errors.New("target node is required")
+	}
+	cfg, err := client.LoadConfig(d.paths.ConfigPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, errors.New("not enrolled yet: run `fencepost join <invite-link>` first")
+		}
+		return nil, err
+	}
+	if cfg == nil || !cfg.Enrolled || cfg.ControlURL == "" || cfg.TenantID == "" {
+		return nil, errors.New("not enrolled yet: run `fencepost join <invite-link>` first")
+	}
+	id, err := keys.Load(d.paths.KeysPath)
+	if err != nil {
+		return nil, fmt.Errorf("load local keys: %w", err)
+	}
+	mesh := d.meshPtr()
+	if mesh == nil {
+		return nil, errors.New("local mesh socket is disabled; start fencepostd with --disco-listen")
+	}
+	if _, ok := mesh.Peer(target); !ok {
+		return nil, fmt.Errorf("peer %q is not in the current netmap", target)
+	}
+	if state, err := mesh.ProbePeer(ctx, target, nil, d.opts.DiscoProbeTimeout); err == nil {
+		d.clearFastPoll()
+		return &PingResult{PeerID: target, State: *state}, nil
+	}
+	cl := client.New(cfg.ControlURL, id)
+	if _, err := cl.Punch(ctx, cfg.TenantID, target, api.PunchRequest{
+		Endpoints: mesh.Endpoints(),
+		TTLSec:    120,
+	}); err != nil {
+		return nil, err
+	}
+	d.setFastPollUntil(d.now().Add(60 * time.Second))
+	return &PingResult{PeerID: target, Initiated: true}, nil
+}
+
+func (d *Daemon) handlePendingPunches(ctx context.Context, cl *client.Client, cfg *client.Config, hb *api.HeartbeatResponse, mesh *wgengine.MagicSock) {
+	now := d.now().UTC()
+	serverRef := hb.ServerTime.UTC()
+	for _, p := range hb.PendingPunches {
+		if p.FromNodeID == "" || p.PunchID == "" {
+			continue
+		}
+		if !p.ExpiresAt.IsZero() && !p.ExpiresAt.After(now) {
+			continue
+		}
+		if _, ok := mesh.Peer(p.FromNodeID); !ok {
+			continue
+		}
+		if p.InReplyTo == "" {
+			// Phase 1: we are the target. Re-probe STUN, reply with fresh
+			// endpoints + synchronized startAt, and probe the initiator.
+			freshCtx, cancel := context.WithTimeout(ctx, maxDaemonDuration(5*time.Second, 2*d.opts.DiscoProbeTimeout))
+			endpoints, _, err := mesh.RefreshEndpoints(freshCtx)
+			cancel()
+			if err != nil {
+				d.log.Debug("fresh endpoint discovery failed during punch", "error", err)
+			}
+			if len(endpoints) == 0 {
+				endpoints = mesh.Endpoints()
+			}
+			startAt := now.Add(d.opts.PunchLeadTime)
+			if !serverRef.IsZero() {
+				startAt = serverRef.Add(d.opts.PunchLeadTime)
+			}
+			if _, err := cl.Punch(ctx, cfg.TenantID, p.FromNodeID, api.PunchRequest{
+				InReplyTo: p.PunchID,
+				Endpoints: endpoints,
+				StartAt:   &startAt,
+				TTLSec:    120,
+			}); err != nil {
+				d.log.Debug("punch reply failed", "from", p.FromNodeID, "error", d.formatError(err))
+			}
+			d.setFastPollUntil(now.Add(60 * time.Second))
+			d.scheduleProbe(mesh, p.FromNodeID, p.Endpoints, startAt, serverRef, now)
+		} else {
+			// Phase 2: we are the initiator and received the target's punchAck.
+			startAt := now
+			if p.StartAt != nil {
+				startAt = p.StartAt.UTC()
+			}
+			d.setFastPollUntil(now.Add(60 * time.Second))
+			d.scheduleProbe(mesh, p.FromNodeID, p.Endpoints, startAt, serverRef, now)
+		}
+	}
+}
+
+func (d *Daemon) scheduleProbe(mesh *wgengine.MagicSock, peerID string, endpoints []string, startAt, serverRef, receivedAt time.Time) {
+	delay := time.Duration(0)
+	if !serverRef.IsZero() {
+		delay = startAt.Sub(serverRef) - time.Since(receivedAt)
+	} else if until := time.Until(startAt); until > 0 {
+		delay = until
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	if delay > 5*time.Second {
+		delay = 5 * time.Second
+	}
+	go func() {
+		bg := d.backgroundContext()
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-bg.Done():
+				timer.Stop()
+				return
+			}
+		}
+		if bg.Err() != nil {
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(bg, maxDaemonDuration(2*time.Second, d.opts.DiscoProbeTimeout))
+		defer cancel()
+		if _, err := mesh.ProbePeer(probeCtx, peerID, endpoints, d.opts.DiscoProbeTimeout); err != nil {
+			d.log.Debug("disco probe after punch failed", "peer", peerID, "error", err)
+			return
+		}
+		d.clearFastPoll()
+	}()
+}
+
+func (d *Daemon) setFastPollUntil(t time.Time) {
+	d.mu.Lock()
+	if t.After(d.fastPollUntil) {
+		d.fastPollUntil = t
+	}
+	d.mu.Unlock()
+}
+
+func (d *Daemon) clearFastPoll() {
+	d.mu.Lock()
+	d.fastPollUntil = time.Time{}
+	d.mu.Unlock()
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func maxDaemonDuration(a, b time.Duration) time.Duration {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 func (d *Daemon) handleIPC(ctx context.Context, req api.IPCRequest) api.IPCResponse {
 	switch req.Command {
+	case api.IPCCommandPing:
+		target := strings.TrimSpace(req.Target)
+		if target == "" {
+			st := d.Status()
+			return api.IPCResponse{OK: false, Error: "ping requires a target node id", Status: &st}
+		}
+		res, err := d.Ping(ctx, target)
+		st := d.Status()
+		if err != nil {
+			return api.IPCResponse{OK: false, Error: d.formatError(err), Status: &st}
+		}
+		if res.Initiated {
+			return api.IPCResponse{OK: true, Message: fmt.Sprintf("punch initiated to %s; waiting for direct path", target), Status: &st}
+		}
+		return api.IPCResponse{OK: true, Message: fmt.Sprintf("pong from %s: %s via %s (%dms)", target, res.State.Endpoint, res.State.Type, res.State.RTTMs), Status: &st}
 	case api.IPCCommandEvents:
 		events, cursor := d.eventsSince(req.Since)
 		return api.IPCResponse{OK: true, Events: events, EventCursor: cursor}
@@ -371,6 +768,14 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 		return err
 	}
 	cl := client.New(cfg.ControlURL, id)
+	mesh, meshErr := d.ensureMesh(id)
+	if meshErr != nil {
+		d.log.Debug("mesh socket unavailable", "error", meshErr)
+	} else if mesh != nil {
+		if err := d.publishEndpoints(ctx, cl, cfg, mesh); err != nil {
+			d.log.Debug("publish endpoints failed", "error", d.formatError(err))
+		}
+	}
 
 	hbCtx, hbCancel := context.WithTimeout(ctx, 15*time.Second)
 	hb, err := cl.Heartbeat(hbCtx, cfg.TenantID, cfg.NodeID, api.HeartbeatRequest{ClientVersion: version.Version})
@@ -396,14 +801,16 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 	d.mu.RUnlock()
 	needMap := forceMap || lastSync.IsZero() || versionsChanged ||
 		now.Sub(lastSync) >= d.opts.MapRefreshInterval
-	if !needMap {
-		return nil
+	if needMap {
+		if err := d.syncMap(ctx, cl, cfg, now); err != nil {
+			d.log.Debug("netmap sync failed", "error", d.formatError(err))
+			return err
+		}
+		d.updateCacheExpiry(d.now().UTC())
 	}
-	if err := d.syncMap(ctx, cl, cfg, now); err != nil {
-		d.log.Debug("netmap sync failed", "error", d.formatError(err))
-		return err
+	if mesh != nil && len(hb.PendingPunches) > 0 {
+		d.handlePendingPunches(ctx, cl, cfg, hb, mesh)
 	}
-	d.updateCacheExpiry(d.now().UTC())
 	return nil
 }
 
@@ -518,8 +925,8 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 		})
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	st := &d.status
+	d.netmap = nm
 	if nm.ETag != "" {
 		st.ETag = nm.ETag
 	}
@@ -542,6 +949,10 @@ func (d *Daemon) applyNetmap(nm *api.Netmap) {
 	}
 	if nm.HeartbeatIntervalSeconds > 0 {
 		st.HeartbeatIntervalSeconds = nm.HeartbeatIntervalSeconds
+	}
+	d.mu.Unlock()
+	if mesh := d.meshPtr(); mesh != nil {
+		mesh.UpdateNetmap(nm)
 	}
 }
 
@@ -696,7 +1107,11 @@ func (d *Daemon) setUnenrolled() {
 	d.status.LastError = ""
 	d.status.PendingPunches = 0
 	d.status.HeartbeatIntervalSeconds = 0
+	d.fastPollUntil = time.Time{}
+	d.lastPublishedEndpoints = nil
+	d.netmap = nil
 	d.mu.Unlock()
+	d.closeMesh()
 }
 
 func timePtr(t time.Time) *time.Time {

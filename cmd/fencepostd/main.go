@@ -41,6 +41,17 @@ func parseDurationOrSeconds(v string) (time.Duration, error) {
 	return time.ParseDuration(v)
 }
 
+func splitList(v string) []string {
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -49,6 +60,8 @@ func main() {
 	stateDir := fs.String("state-dir", "", "state directory (env FENCEPOST_STATE_DIR; default /var/lib/fencepost as root)")
 	ipcSocket := fs.String("ipc-socket", envOr("FENCEPOST_IPC_SOCKET", ipc.DefaultUnixSocket), "local IPC socket path (env FENCEPOST_IPC_SOCKET)")
 	dnsListen := fs.String("dns-listen", envOr("FENCEPOST_DNS_LISTEN", "100.120.0.53:53"), "MagicDNS listen address, or 'off' to disable (env FENCEPOST_DNS_LISTEN)")
+	discoListen := fs.String("disco-listen", envOr("FENCEPOST_DISCO_LISTEN", ":41820"), "UDP address for MagicSock/STUN/Disco, or 'off' to disable (env FENCEPOST_DISCO_LISTEN)")
+	stunList := fs.String("stun", envOr("FENCEPOST_STUN_SERVERS", "stun.cloudflare.com:3478,stun.l.google.com:19302"), "comma-separated STUN servers for reflexive discovery (env FENCEPOST_STUN_SERVERS)")
 	heartbeatStr := fs.String("heartbeat-interval", envOr("FENCEPOST_HEARTBEAT_INTERVAL", ""), "override control-plane heartbeat interval, e.g. 120s (env FENCEPOST_HEARTBEAT_INTERVAL)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -84,6 +97,8 @@ func main() {
 		StateDir:          resolvedStateDir,
 		SocketPath:        strings.TrimSpace(*ipcSocket),
 		DNSListen:         strings.TrimSpace(*dnsListen),
+		DiscoListen:       strings.TrimSpace(*discoListen),
+		STUNServers:       splitList(*stunList),
 		HeartbeatInterval: heartbeatOverride,
 		Logger:            logger,
 	}
@@ -98,6 +113,8 @@ func main() {
 		"stateDir", resolvedStateDir,
 		"ipcSocket", opts.SocketPath,
 		"dnsListen", opts.DNSListen,
+		"discoListen", opts.DiscoListen,
+		"stunServers", len(opts.STUNServers),
 		"dataPlane", daemon.DataPlaneInactive,
 	)
 

@@ -50,6 +50,7 @@ type DaemonEvent struct {
 type IPCRequest struct {
 	Command string `json:"command"`
 	Since   uint64 `json:"since,omitempty"`
+	Target  string `json:"target,omitempty"`
 }
 
 // IPCResponse is the daemon's reply to an IPCRequest. Error is populated when
@@ -65,13 +66,17 @@ type IPCResponse struct {
 
 // DaemonPeer is the CLI-facing summary of a netmap peer.
 type DaemonPeer struct {
-	ID        string   `json:"id"`
-	Hostname  string   `json:"hostname"`
-	IPv4      string   `json:"ipv4,omitempty"`
-	IPv6      string   `json:"ipv6,omitempty"`
-	OS        string   `json:"os,omitempty"`
-	Tags      []string `json:"tags,omitempty"`
-	Endpoints []string `json:"endpoints,omitempty"`
+	ID           string     `json:"id"`
+	Hostname     string     `json:"hostname"`
+	IPv4         string     `json:"ipv4,omitempty"`
+	IPv6         string     `json:"ipv6,omitempty"`
+	OS           string     `json:"os,omitempty"`
+	Tags         []string   `json:"tags,omitempty"`
+	Endpoints    []string   `json:"endpoints,omitempty"`
+	Path         string     `json:"path,omitempty"`
+	PathEndpoint string     `json:"pathEndpoint,omitempty"`
+	RTTMs        int        `json:"rttMs,omitempty"`
+	LastProbe    *time.Time `json:"lastProbe,omitempty"`
 }
 
 // DaemonStatus reports the daemon's current enrollment, control-plane sync,
@@ -103,6 +108,12 @@ type DaemonStatus struct {
 	LastError                string       `json:"lastError,omitempty"`
 	PendingPunches           int          `json:"pendingPunches"`
 	HeartbeatIntervalSeconds int          `json:"heartbeatIntervalSeconds,omitempty"`
+	MeshRunning              bool         `json:"meshRunning"`
+	DiscoListenAddr          string       `json:"discoListenAddr,omitempty"`
+	Endpoints                []string     `json:"endpoints,omitempty"`
+	ReflexiveEndpoint        string       `json:"reflexiveEndpoint,omitempty"`
+	NATMapping               string       `json:"natMapping,omitempty"`
+	FastPolling              bool         `json:"fastPolling,omitempty"`
 	DNSListenAddr            string       `json:"dnsListenAddr,omitempty"`
 	DNSRunning               bool         `json:"dnsRunning"`
 	DNSLastError             string       `json:"dnsLastError,omitempty"`

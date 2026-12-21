@@ -1,0 +1,262 @@
+package wgengine
+
+import (
+	"context"
+	"encoding/binary"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/radryc/fencepost/pkg/api"
+	"github.com/radryc/fencepost/pkg/keys"
+	"github.com/radryc/fencepost/pkg/nat"
+)
+
+func quietLog() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+}
+
+func newKeyIdentity(t *testing.T) *keys.Identity {
+	t.Helper()
+	id, err := keys.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func startSock(t *testing.T, nodeID string, id *keys.Identity, extra ...func(*Config)) *MagicSock {
+	t.Helper()
+	cfg := Config{
+		NodeID:           nodeID,
+		DiscoKey:         id.DiscoKey(),
+		ListenAddr:       "127.0.0.1:0",
+		DebounceInterval: 0,
+		ProbeTimeout:     500 * time.Millisecond,
+		Logger:           quietLog(),
+	}
+	for _, fn := range extra {
+		fn(&cfg)
+	}
+	m, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New MagicSock: %v", err)
+	}
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatalf("Start MagicSock: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	return m
+}
+
+func TestMagicSockEndpointsProbeAndNetmapUpdates(t *testing.T) {
+	idA := newKeyIdentity(t)
+	idB := newKeyIdentity(t)
+	idC := newKeyIdentity(t)
+	sockA := startSock(t, "node-a", idA)
+	sockB := startSock(t, "node-b", idB)
+
+	if sockA.LocalAddr().Addr().Unmap() != netip.MustParseAddr("127.0.0.1") || sockA.LocalAddr().Port() == 0 {
+		t.Fatalf("unexpected local addr %s", sockA.LocalAddr())
+	}
+	if eps := sockA.Endpoints(); len(eps) != 1 || eps[0] != sockA.LocalAddr().String() {
+		t.Fatalf("local endpoints = %v, want [%s]", eps, sockA.LocalAddr())
+	}
+
+	sockA.UpdateNetmap(&api.Netmap{Peers: []api.NodeView{{
+		ID: "node-b", Hostname: "beta", IPv4: "100.120.0.2",
+		DiscoKey: idB.DiscoPublic, Endpoints: sockB.Endpoints(),
+	}}})
+	sockB.UpdateNetmap(&api.Netmap{Peers: []api.NodeView{{
+		ID: "node-a", Hostname: "alpha", IPv4: "100.120.0.1",
+		DiscoKey: idA.DiscoPublic, Endpoints: sockA.Endpoints(),
+	}}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	state, err := sockA.ProbePeer(ctx, "node-b", nil, 2*time.Second)
+	if err != nil {
+		t.Fatalf("ProbePeer: %v", err)
+	}
+	if state.Type != PathLan || state.Endpoint != sockB.LocalAddr().String() || state.RTTMs < 0 {
+		t.Fatalf("path state = %+v", state)
+	}
+	paths := sockA.Paths()
+	if p, ok := paths["node-b"]; !ok || p.Endpoint != state.Endpoint {
+		t.Fatalf("Paths = %+v", paths)
+	}
+	// B authenticated the Ping from A and recorded last-receive activity.
+	waitFor(t, "B last recv recorded", func() bool {
+		p, ok := sockB.Paths()["node-a"]
+		return ok && !p.LastRecv.IsZero()
+	})
+
+	// Unknown peer and unreachable endpoint fail cleanly.
+	if _, err := sockA.ProbePeer(ctx, "missing", nil, 100*time.Millisecond); err == nil {
+		t.Fatal("expected unknown peer probe error")
+	}
+	sockA.UpdateNetmap(&api.Netmap{Peers: []api.NodeView{{
+		ID: "ghost", DiscoKey: idC.DiscoPublic, Endpoints: []string{"127.0.0.1:1"},
+	}}})
+	if _, err := sockA.ProbePeer(ctx, "ghost", nil, 150*time.Millisecond); err == nil {
+		t.Fatal("expected unreachable peer probe error")
+	}
+	if _, err := sockA.ProbePeer(ctx, "node-b", nil, time.Second); err == nil {
+		t.Fatal("expected node-b to be removed after netmap update")
+	}
+	if len(sockA.Paths()) != 0 {
+		t.Fatalf("stale paths after netmap update: %+v", sockA.Paths())
+	}
+}
+
+func TestMagicSockSTUNDiscoveryAndFallbackPort(t *testing.T) {
+	mapped := netip.MustParseAddrPort("203.0.113.7:41820")
+	stunAddr := startTestSTUN(t, mapped)
+	updated := make(chan struct{}, 4)
+	id := newKeyIdentity(t)
+	sock := startSock(t, "node-stun", id, func(cfg *Config) {
+		cfg.STUNServers = []string{stunAddr}
+		cfg.OnUpdate = func() {
+			select {
+			case updated <- struct{}{}:
+			default:
+			}
+		}
+	})
+	eps := sock.Endpoints()
+	if len(eps) != 2 || eps[0] != sock.LocalAddr().String() || eps[1] != mapped.String() {
+		t.Fatalf("STUN endpoints = %v, want local + %s", eps, mapped)
+	}
+	if sock.ReflexiveEndpoint() != mapped {
+		t.Fatalf("reflexive = %s, want %s", sock.ReflexiveEndpoint(), mapped)
+	}
+	select {
+	case <-updated:
+	default:
+		t.Fatal("OnUpdate was not called for initial endpoint discovery")
+	}
+
+	// RefreshEndpoints always notifies subscribers.
+	select {
+	case <-updated:
+		// drain any earlier notification
+	default:
+	}
+	if _, _, err := sock.RefreshEndpoints(context.Background()); err != nil {
+		t.Fatalf("RefreshEndpoints: %v", err)
+	}
+	select {
+	case <-updated:
+	case <-time.After(time.Second):
+		t.Fatal("OnUpdate not called on refresh")
+	}
+
+	// If the configured UDP port is busy, Start falls back to an ephemeral port.
+	busy, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	busyAddr := busy.LocalAddr().(*net.UDPAddr).AddrPort()
+	id2 := newKeyIdentity(t)
+	fallback, err := New(Config{
+		NodeID: "fallback", DiscoKey: id2.DiscoKey(), ListenAddr: busyAddr.String(),
+		ProbeTimeout: 200 * time.Millisecond, Logger: quietLog(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fallback.Start(context.Background()); err != nil {
+		t.Fatalf("fallback Start: %v", err)
+	}
+	defer fallback.Close()
+	if fallback.LocalAddr().Port() == busyAddr.Port() {
+		t.Fatalf("fallback reused busy port %d", busyAddr.Port())
+	}
+	if fallback.LocalAddr().Port() == 0 {
+		t.Fatal("fallback got zero port")
+	}
+}
+
+func waitFor(t *testing.T, what string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func startTestSTUN(t *testing.T, mapped netip.AddrPort) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 20 {
+				continue
+			}
+			msg := buf[:n]
+			if binary.BigEndian.Uint16(msg[0:2]) != 0x0001 || binary.BigEndian.Uint32(msg[4:8]) != 0x2112A442 {
+				continue
+			}
+			var tx [12]byte
+			copy(tx[:], msg[8:20])
+			var a [4]byte
+			ip := mapped.Addr().As4()
+			port := mapped.Port() ^ uint16(0x2112A442>>16)
+			var cookie [4]byte
+			binary.BigEndian.PutUint32(cookie[:], 0x2112A442)
+			for i := 0; i < 4; i++ {
+				a[i] = ip[i] ^ cookie[i]
+			}
+			resp := make([]byte, 20+4+8)
+			binary.BigEndian.PutUint16(resp[0:2], 0x0101)
+			binary.BigEndian.PutUint16(resp[2:4], 12)
+			binary.BigEndian.PutUint32(resp[4:8], 0x2112A442)
+			copy(resp[8:20], tx[:])
+			binary.BigEndian.PutUint16(resp[20:22], 0x0020)
+			binary.BigEndian.PutUint16(resp[22:24], 8)
+			resp[25] = 0x01
+			binary.BigEndian.PutUint16(resp[26:28], port)
+			copy(resp[28:32], a[:])
+			_, _ = pc.WriteTo(resp, from)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = pc.Close()
+		<-done
+	})
+	return pc.LocalAddr().String()
+}
+
+func TestMagicSockRejectsInvalidConfigAndPeerKey(t *testing.T) {
+	if _, err := New(Config{}); err == nil || !strings.Contains(err.Error(), "NodeID") {
+		t.Fatalf("New empty config error = %v", err)
+	}
+	id := newKeyIdentity(t)
+	sock := startSock(t, "node", id)
+	sock.UpdateNetmap(&api.Netmap{Peers: []api.NodeView{{ID: "nokey", Hostname: "nokey"}}})
+	if _, err := sock.ProbePeer(context.Background(), "nokey", []string{"127.0.0.1:1"}, 100*time.Millisecond); err == nil {
+		t.Fatal("expected error for peer without DiscoKey")
+	}
+	if sock.MappingBehavior() != nat.MappingUnknown {
+		t.Fatalf("mapping = %s, want unknown", sock.MappingBehavior())
+	}
+}

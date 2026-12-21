@@ -163,6 +163,35 @@ func buildBindingRequest(tx [12]byte) []byte {
 	return msg
 }
 
+// NewTransactionID returns a cryptographically random STUN transaction ID.
+func NewTransactionID() ([12]byte, error) {
+	var tx [12]byte
+	_, err := rand.Read(tx[:])
+	return tx, err
+}
+
+// BindingRequest builds a STUN Binding request carrying tx.
+func BindingRequest(tx [12]byte) []byte { return buildBindingRequest(tx) }
+
+// LooksLikeBindingResponse reports whether msg has a STUN Binding response
+// header (success or error) and the STUN magic cookie.
+func LooksLikeBindingResponse(msg []byte) bool {
+	if len(msg) < stunHeaderSize {
+		return false
+	}
+	typ := binary.BigEndian.Uint16(msg[0:2])
+	if typ != stunBindingSuccess && typ != stunBindingError {
+		return false
+	}
+	return binary.BigEndian.Uint32(msg[4:8]) == stunMagic
+}
+
+// ParseBindingResponse validates a STUN Binding response against tx and
+// returns the reflexive ip:port from XOR-MAPPED-ADDRESS (or MAPPED-ADDRESS).
+func ParseBindingResponse(msg []byte, tx [12]byte) (netip.AddrPort, error) {
+	return parseBindingResponse(msg, tx)
+}
+
 func parseBindingResponse(msg []byte, tx [12]byte) (netip.AddrPort, error) {
 	if len(msg) < stunHeaderSize {
 		return netip.AddrPort{}, errors.New("short stun message")
