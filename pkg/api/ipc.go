@@ -19,6 +19,10 @@ const (
 	// IPCCommandExitNodeUse selects or clears the exit node ("none") for
 	// default-route traffic.
 	IPCCommandExitNodeUse = "exit_node_use"
+
+	// IPCCommandEnroll performs invite/auth-key enrollment on the privileged
+	// daemon side so unprivileged users can join after package/service install.
+	IPCCommandEnroll = "enroll"
 )
 
 // Daemon event types published over local IPC for optional UI helpers such as
@@ -56,9 +60,14 @@ type DaemonEvent struct {
 // IPCRequest is the single-request JSON message sent over the local IPC
 // socket/pipe. Since is only used by the events command.
 type IPCRequest struct {
-	Command string `json:"command"`
-	Since   uint64 `json:"since,omitempty"`
-	Target  string `json:"target,omitempty"`
+	Command    string   `json:"command"`
+	Since      uint64   `json:"since,omitempty"`
+	Target     string   `json:"target,omitempty"`
+	Invite     string   `json:"invite,omitempty"`
+	AuthKey    string   `json:"authKey,omitempty"`
+	ControlURL string   `json:"controlUrl,omitempty"`
+	Hostname   string   `json:"hostname,omitempty"`
+	Tags       []string `json:"tags,omitempty"`
 }
 
 // IPCResponse is the daemon's reply to an IPCRequest. Error is populated when

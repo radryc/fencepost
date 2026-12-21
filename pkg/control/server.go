@@ -93,6 +93,7 @@ func NewServer(cfg Config, st store.Store) *Server {
 		}
 	}
 	s.routes()
+	s.applyBootstrap()
 	return s
 }
 

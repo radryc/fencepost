@@ -31,11 +31,11 @@ go test -v ./pkg/relay ./pkg/kernelwg ./pkg/transparency ./pkg/lbedge ./pkg/conn
 | `pkg/ipam` | IPv4 allocation, reserved MagicDNS IP skipping, pool exhaustion. |
 | `pkg/keys` | Key generation, persistence permissions, stable node ID derivation. |
 | `pkg/store` | Same conformance suite against in-memory, SQLite, MonoFS, and Firestore REST (fake endpoint) backends: quotas, concurrent race at cap, re-registration without double counting, ephemeral reaping (including persistence when quota rejects), revocation/key epoch, heartbeat punch popping, restart persistence, nonce replay, policy/DNS record versions, members, and device-auth records; Firestore optimistic-concurrency persistence across instances. |
-| `pkg/control` | Full HTTP lifecycle: health/well-known, tenant quotas, invites, auth keys, register, signed map/ETag/304, heartbeat, endpoints, punch delivery, policy validation, custom DNS records, revocation, suspended tenants, replay rejection, members/roles, device login flow, OIDC and Firebase bearer verification + tenant role authorization, subnet-route/exit-node validation, signed key-transparency log registration/revocation entries and verification. |
+| `pkg/control` | Full HTTP lifecycle: health/well-known, tenant quotas, invites, auth keys, register, signed map/ETag/304, heartbeat, endpoints, punch delivery, policy validation, custom DNS records, revocation, suspended tenants, replay rejection, members/roles, device login flow, OIDC and Firebase bearer verification + tenant role authorization, subnet-route/exit-node validation, signed key-transparency log registration/revocation entries and verification, and bootstrap tenant/auth-key/invite creation for Strata `--vpn`. |
 | `pkg/client` | Invite link/token parsing, config/cache round-trip and permissions, invite validation. |
 | `pkg/magicdns` | A/AAAA/PTR/custom records, NXDOMAIN/NODATA, cache replacement, TTL, UDP and TCP serving. |
 | `pkg/ipc` | Unix socket permissions, stale socket cleanup, malformed requests, panic recovery, client calls. |
-| `pkg/daemon` | Enrollment/late enrollment, heartbeat/netmap loop, offline cache restore, MagicDNS, events, revocation, down/up suspension, mesh ping/punch, data-plane engine wiring and graceful TUN failure, Strata cluster selection, exit-node selection/persistence, advertised endpoints, relay listener wiring, kernel fast-path wiring. |
+| `pkg/daemon` | Enrollment/late enrollment (including daemon-side IPC enrollment so unprivileged users can run `fencepost join` after package/service install), heartbeat/netmap loop, offline cache restore, MagicDNS, events, revocation, down/up suspension, mesh ping/punch, data-plane engine wiring and graceful TUN failure, Strata cluster selection, exit-node selection/persistence, advertised endpoints, relay listener wiring, kernel fast-path wiring. |
 | `pkg/wgengine` | MagicSock endpoint discovery/STUN/probing/netmap updates, port fallback, full WireGuard packet exchange over MagicSock with in-memory TUNs, authenticated relay-tunneled WireGuard data path, advertised subnet/exit-node allowed IPs, ACL fail-closed behavior, kernel fast-path peer reconciliation with fake runner, engine OS/DNS error surfacing. |
 | `pkg/nat` | STUN request/response parsing, XOR-MAPPED-ADDRESS/MAPPED-ADDRESS, NAT mapping classification, timeouts/cancellation, NAT-PMP map/unmap, UPnP IGD description/SOAP mapping, auto-mapper fallback. |
 | `pkg/disco` | NaCl-box Ping/Pong framing, tamper/wrong-key rejection, UDP server probing. |
@@ -373,6 +373,59 @@ fencepost lb forward --port 10001
 
 `fencepost lb list` queries the active connector's VPN HTTP status endpoint `/.fencepost/lb/services` (over `--cluster`, `--connector`, or `--status-url` override); `fencepost lb forward` mirrors the requested allocated ports (or all when `--port` is omitted) on local `--listen` (default `127.0.0.1`) and runs until interrupted. The automated tests cover the status URL resolution, snapshot fetching, registry parsing, SNI parsing, and proxy/forwarder behavior; the CLI loop itself is exercised manually with a live cluster.
 
+## 7b. Packages, one-step setup & Strata `up --vpn`
+
+Build packages, archives, and interactive setup binaries:
+
+```bash
+./scripts/build-all.sh
+```
+
+Outputs include stable release assets in `dist/`:
+
+- `fencepost_linux_amd64.deb`, `fencepost_linux_arm64.deb`
+- `fencepost-linux-amd64.rpm`, `fencepost-linux-arm64.rpm`
+- `fencepost-setup.sh` (Linux interactive installer/setup)
+- `fencepost-setup.exe`, `fencepost-setup-arm64.exe` (Windows interactive installer/setup)
+- per-platform `.tar.gz`/`.zip` archives (Windows zips include `fencepost-setup.exe`; Linux tarballs include `fencepost-setup.sh`)
+
+Install directly with native package managers:
+
+```bash
+# Debian/Ubuntu
+sudo apt install ./dist/fencepost_linux_amd64.deb
+# or: sudo dpkg -i ./dist/fencepost_linux_amd64.deb
+
+# Fedora/RHEL-compatible
+sudo dnf install ./dist/fencepost-linux-amd64.rpm
+# or: sudo rpm -Uvh ./dist/fencepost-linux-amd64.rpm
+```
+
+Package maintainer scripts create the `fencepost` group/state dirs, reload systemd, enable/start `fencepostd`, and print the single follow-up command `fencepost join '<invite-link>'`.
+
+Interactive one-step setup (asks only install confirmation + invite link):
+
+```bash
+./dist/fencepost-setup.sh
+# or non-interactive:
+./dist/fencepost-setup.sh --invite "fencepost://join?..." --yes
+```
+
+On Windows run `fencepost-setup.exe` (UAC elevation prompt): it installs binaries + Wintun, updates PATH, adds the UDP 41820 firewall rule, installs/starts `FencepostService`, asks for the invite link, and enrolls via the daemon. See `docs/windows-validation.md` for the manual Windows runtime validation checklist.
+
+Strata integration:
+
+```bash
+# In the Strata checkout:
+./bin/strata up --vpn
+# Existing cluster with a reachable control URL:
+./bin/strata up --cluster existing --vpn --fencepost-url https://api.vpn.example.com
+```
+
+`--vpn` enables the Strata chart's `fencepost` resources (SQLite control-plane Deployment/Service/PVC, bootstrap connector auth key + long-lived invite Secret, unprivileged connector Deployment with lb-edge sync/relay, kind/k3d NodePort mappings), skips the legacy `/etc/hosts` banner, and prints one `fencepost join "fencepost://..."` link. No manual curl/Secret/Helm steps are required. The client then runs `fencepost-setup.sh` / `fencepost-setup.exe`, pastes that link, and opens `http://guardian.strata.local` through MagicDNS.
+
+Automated tests cover control bootstrap tenant/auth-key/invite creation, daemon IPC enroll, package build artifacts, and Strata CLI dry-run `--vpn` wiring. Live kind/k3d installs and Windows runtime steps require a machine with Docker/Windows as documented.
+
 ## 8. Firestore, Firebase auth & browser popup login
 
 Automated coverage runs the full store conformance suite against a fake Firestore REST endpoint (optimistic updateTime conflict retries included) and verifies Firebase Auth ID tokens with a fake securetoken JWKS server.
@@ -489,6 +542,6 @@ go test -race -count=10 ./pkg/wgengine -run TestEngineWireGuard
 - Exit nodes/subnet routes are verified at plan, WireGuard allowed-IP, daemon config/IPC, and control validation layers; actual OS default-route replacement via the `0.0.0.0/1`+`128.0.0.0/1` rules should be validated on a privileged test host/namespace. Traffic to private RFC1918 ranges while an exit node is active is not specially excluded by route policy.
 - Linux kernel WireGuard fast path is command-planned/tested with a fake runner only; real kernel module execution, ACL filtering, and NAT traversal in kernel mode are not implemented/validated (userspace mode remains the full-featured default).
 - Key transparency is a file-backed signed hash-chained log on the control plane (plus client verification/pinning); it is not a distributed gossip/consensus log and is disabled unless `--transparency-key-file` is configured.
-- Packaging tool execution (nfpm/WiX/MSI), Windows firewall runtime validation, live Kubernetes `lb-edge` deployment/Helm install, and lb-edge gRPC `ListServices` (HTTP `/services` is used) remain unvalidated/future work. Android (Phase 5) remains intentionally out of scope.
+- Windows MSI/WiX build and Windows runtime validation (Wintun, service, NRPT, firewall, installer repare) are pending a Windows machine; see `docs/windows-validation.md` for the exact checklist. Linux `.deb`/`.rpm` packages are built with nfpm in `scripts/build-all.sh`; a full install/uninstall cycle on a disposable VM should still be exercised. Live Kubernetes `lb-edge` deployment/Helm install and lb-edge gRPC `ListServices` (HTTP `/services` is used) remain unvalidated/future work. Android (Phase 5) remains intentionally out of scope.
 - PQ-PSK: chunked authenticated UDP transport orchestration is implemented over the mesh payload channel (`propose`/`ack`/`commit`), commits install rotated preshared keys into WireGuard, retries are idempotent, and periodic rotation is controlled by `--pq-rotation-interval` (`FENCEPOST_PQ_ROTATION_INTERVAL`, default `10m`, `off` disables). Tests cover chunk reassembly, live two-daemon rotation, tamper rejection, and WireGuard PSK retention.
 - OTLP telemetry can be enabled with `--otlp-endpoint http://collector:4318` (or `FENCEPOST_OTLP_ENDPOINT`) and `--otlp-interval 30s`; tests cover payload structure and daemon export wiring.

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build Fencepost binaries for every supported target platform.
+# Build Fencepost binaries, Windows setup exe, Linux tar archives, and .deb/.rpm packages.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -17,6 +17,54 @@ LDFLAGS="-s -w -X github.com/radryc/fencepost/pkg/version.Version=$VERSION -X gi
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
+run_nfpm() {
+  if command -v nfpm >/dev/null 2>&1; then
+    nfpm "$@"
+  else
+    go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.0 "$@"
+  fi
+}
+
+build_packages() {
+  arch="$1"
+  bindir="$2"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  pkgver="$VERSION"
+  rpmver="${VERSION%%-*}"
+  rpmrel="1"
+  case "$VERSION" in
+    *-*) rpmrel="${VERSION#*-}" ;;
+  esac
+  # Debian versions use ~ for pre-release separators.
+  debver="$(printf '%s' "$VERSION" | sed 's/-/~/g')"
+
+  python3 - "$ROOT" "$bindir" "$arch" "$debver" "$ROOT/packaging/nfpm/deb.yaml" "$tmp/deb.yaml" <<'PY'
+import sys
+root, bindir, arch, ver, src, dst = sys.argv[1:]
+s = open(src).read()
+s = s.replace("arch: amd64", "arch: " + arch)
+s = s.replace("version: 0.1.0", "version: " + ver)
+s = s.replace("./bin/", bindir.rstrip("/") + "/")
+s = s.replace("./packaging/", root.rstrip("/") + "/packaging/")
+open(dst, "w").write(s)
+PY
+  run_nfpm package --config "$tmp/deb.yaml" --target "$OUT/fencepost_linux_${arch}.deb"
+
+  python3 - "$ROOT" "$bindir" "$arch" "$rpmver" "$rpmrel" "$ROOT/packaging/nfpm/rpm.yaml" "$tmp/rpm.yaml" <<'PY'
+import sys
+root, bindir, arch, ver, rel, src, dst = sys.argv[1:]
+s = open(src).read()
+s = s.replace("arch: amd64", "arch: " + arch)
+s = s.replace("version: 0.1.0", "version: " + ver)
+s = s.replace("release: 1", "release: " + rel)
+s = s.replace("./bin/", bindir.rstrip("/") + "/")
+s = s.replace("./packaging/", root.rstrip("/") + "/packaging/")
+open(dst, "w").write(s)
+PY
+  run_nfpm package --config "$tmp/rpm.yaml" --target "$OUT/fencepost-linux-${arch}.rpm"
+}
+
 for plat in $PLATFORMS; do
   os="${plat%/*}"
   arch="${plat#*/}"
@@ -30,6 +78,22 @@ for plat in $PLATFORMS; do
     CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" \
       -o "$dir/$cmd$ext" "./cmd/$cmd"
   done
+  if [ "$os" = "windows" ]; then
+    echo "building fencepost-setup for windows/$arch"
+    CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" \
+      -o "$dir/fencepost-setup.exe" ./cmd/fencepost-setup
+    if [ "$arch" = "amd64" ]; then
+      cp "$dir/fencepost-setup.exe" "$OUT/fencepost-setup.exe"
+    else
+      cp "$dir/fencepost-setup.exe" "$OUT/fencepost-setup-${arch}.exe"
+    fi
+  fi
+  if [ "$os" = "linux" ]; then
+    cp packaging/scripts/fencepost-setup.sh "$dir/fencepost-setup.sh"
+    chmod +x "$dir/fencepost-setup.sh"
+    cp packaging/systemd/fencepostd.service "$dir/fencepostd.service"
+    build_packages "$arch" "$dir"
+  fi
   if [ "$os" = "windows" ] && command -v python3 >/dev/null 2>&1; then
     python3 - "$OUT/$name" "$OUT/$name.zip" <<'PY'
 import os, sys, zipfile
@@ -46,6 +110,15 @@ PY
   rm -rf "$dir"
 done
 
-(cd "$OUT" && sha256sum *.tar.gz *.zip > SHA256SUMS 2>/dev/null || sha256sum *.tar.gz > SHA256SUMS)
+cp packaging/scripts/fencepost-setup.sh "$OUT/fencepost-setup.sh"
+chmod +x "$OUT/fencepost-setup.sh"
+cp packaging/scripts/install.sh "$OUT/install.sh"
+cp packaging/scripts/install.ps1 "$OUT/install.ps1"
+(
+  cd "$OUT"
+  for f in *.tar.gz *.zip *.deb *.rpm fencepost-setup.exe fencepost-setup-arm64.exe fencepost-setup.sh install.sh install.ps1; do
+    [ -f "$f" ] && sha256sum "$f"
+  done > SHA256SUMS
+)
 echo "Artifacts written to $OUT"
 ls -la "$OUT"

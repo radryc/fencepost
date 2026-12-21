@@ -21,6 +21,14 @@ contents:
     dst: /usr/bin/fencepost-control
     file_info:
       mode: 0755
+  - src: ./bin/fencepost-connector
+    dst: /usr/bin/fencepost-connector
+    file_info:
+      mode: 0755
+  - src: ./bin/fencepost-tray
+    dst: /usr/bin/fencepost-tray
+    file_info:
+      mode: 0755
   - src: ./packaging/systemd/fencepostd.service
     dst: /usr/lib/systemd/system/fencepostd.service
     file_info:
@@ -33,6 +41,9 @@ contents:
     dst: /usr/lib/firewalld/services/fencepost.xml
     file_info:
       mode: 0644
+scripts:
+  postinstall: ./packaging/scripts/postinstall.sh
+  preremove: ./packaging/scripts/preremove.sh
 overrides:
   rpm:
     depends:

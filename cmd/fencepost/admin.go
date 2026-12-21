@@ -418,3 +418,118 @@ func cmdInviteRevoke(args []string) error {
 	fmt.Printf("Revoked invite %s in tenant %s\n", pos[1], pos[0])
 	return nil
 }
+
+func cmdAuthKey(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: fencepost auth-key <create|list|revoke> ...")
+	}
+	switch args[0] {
+	case "create":
+		return cmdAuthKeyCreate(args[1:])
+	case "list", "ls":
+		return cmdAuthKeyList(args[1:])
+	case "revoke":
+		return cmdAuthKeyRevoke(args[1:])
+	default:
+		return fmt.Errorf("unknown auth-key subcommand %q", args[0])
+	}
+}
+
+func cmdAuthKeyCreate(args []string) error {
+	fs := newFlagSet("auth-key create")
+	controlURL, adminToken, stateDir := adminCommonFlags(fs)
+	tags := fs.String("tags", "", "comma-separated ACL tags (e.g. tag:strata-cluster)")
+	clusterName := fs.String("cluster-name", "", "optional Strata cluster name label")
+	reusable := fs.Bool("reusable", true, "allow the key to enroll/refresh multiple times")
+	ephemeral := fs.Bool("ephemeral", false, "register nodes as ephemeral with automatic lease expiry")
+	ttl := fs.Duration("ttl", 0, "key lifetime (default control InviteTTL)")
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	var tenantArg string
+	if len(pos) == 1 {
+		tenantArg = strings.TrimSpace(pos[0])
+	} else {
+		return errors.New("usage: fencepost auth-key create <tenant> [--tags tag:a,tag:b] [--cluster-name name] [--single-use] [--ephemeral]")
+	}
+	admin, err := resolveAdmin(*controlURL, *stateDir, *adminToken)
+	if err != nil {
+		return err
+	}
+	req := api.CreateAuthKeyRequest{
+		Reusable:    *reusable,
+		Ephemeral:   *ephemeral,
+		Tags:        parseTagList(*tags),
+		ClusterName: strings.TrimSpace(*clusterName),
+	}
+	if *ttl > 0 {
+		req.TTLSeconds = int(ttl.Seconds())
+	}
+	ctx, cancel := adminContext()
+	defer cancel()
+	created, err := admin.CreateAuthKey(ctx, tenantArg, req)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Created auth key %s for tenant %s\n", created.ID, created.TenantID)
+	fmt.Printf("Key (shown once): %s\n", created.Key)
+	if created.ClusterName != "" {
+		fmt.Printf("Cluster: %s\n", created.ClusterName)
+	}
+	if len(created.Tags) > 0 {
+		fmt.Printf("Tags: %s\n", strings.Join(created.Tags, ", "))
+	}
+	return nil
+}
+
+func cmdAuthKeyList(args []string) error {
+	fs := newFlagSet("auth-key list")
+	controlURL, adminToken, stateDir := adminCommonFlags(fs)
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: fencepost auth-key list <tenant>")
+	}
+	admin, err := resolveAdmin(*controlURL, *stateDir, *adminToken)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := adminContext()
+	defer cancel()
+	keys, err := admin.ListAuthKeys(ctx, strings.TrimSpace(pos[0]))
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tREUSABLE\tEPHEMERAL\tTAGS\tCLUSTER\tEXPIRES\tREVOKED")
+	for _, k := range keys {
+		fmt.Fprintf(tw, "%s\t%t\t%t\t%s\t%s\t%s\t%t\n", k.ID, k.Reusable, k.Ephemeral, strings.Join(k.Tags, ","), k.ClusterName, k.ExpiresAt.Format(time.RFC3339), k.Revoked)
+	}
+	return tw.Flush()
+}
+
+func cmdAuthKeyRevoke(args []string) error {
+	fs := newFlagSet("auth-key revoke")
+	controlURL, adminToken, stateDir := adminCommonFlags(fs)
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 2 {
+		return errors.New("usage: fencepost auth-key revoke <tenant> <key-id>")
+	}
+	admin, err := resolveAdmin(*controlURL, *stateDir, *adminToken)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := adminContext()
+	defer cancel()
+	if err := admin.RevokeAuthKey(ctx, strings.TrimSpace(pos[0]), strings.TrimSpace(pos[1])); err != nil {
+		return err
+	}
+	fmt.Printf("Revoked auth key %s in tenant %s\n", pos[1], pos[0])
+	return nil
+}

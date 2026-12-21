@@ -211,6 +211,25 @@ func cmdJoin(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Prefer daemon-side enrollment when fencepostd is running: the service
+	// owns the privileged state directory (and on Windows the LocalSystem
+	// state), so unprivileged users can join with one command.
+	if !*allowRelayPeer && strings.TrimSpace(*relayPeer) == "" && strings.TrimSpace(*relayURL) == "" &&
+		strings.TrimSpace(*advertiseRoutes) == "" && !*advertiseExit {
+		if resp, ok := daemonCall(ipcSocketFor(*ipcSocket), api.IPCRequest{
+			Command: api.IPCCommandEnroll, Invite: pos[0], Hostname: strings.TrimSpace(*hostname),
+		}, 60*time.Second); ok && resp != nil {
+			if !resp.OK {
+				return errors.New(resp.Error)
+			}
+			if resp.Status != nil {
+				printDaemonStatus(resp.Status, false)
+				return nil
+			}
+			fmt.Println(resp.Message)
+			return nil
+		}
+	}
 	paths := client.Paths(client.ResolveStateDir(*stateDir))
 	cfg, err := loadConfigOrEmpty(paths.ConfigPath)
 	if err != nil {

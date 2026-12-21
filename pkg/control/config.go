@@ -39,6 +39,9 @@ type Config struct {
 	FirebaseJWKSURL      string
 	TransparencyKeyFile  string
 	TransparencyLogFile  string
+	BootstrapAuthKey     string
+	BootstrapInviteToken string
+	BootstrapClusterName string
 	PlatformAdmins       []string
 	DefaultMaxEndpoints  int
 	DefaultCIDR          string
@@ -92,6 +95,9 @@ func ParseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 	cfg.FirebaseJWKSURL = envOr(getenv, "FENCEPOST_FIREBASE_JWKS_URL", cfg.FirebaseJWKSURL)
 	cfg.TransparencyKeyFile = getenv("FENCEPOST_TRANSPARENCY_KEY_FILE")
 	cfg.TransparencyLogFile = getenv("FENCEPOST_TRANSPARENCY_LOG_FILE")
+	cfg.BootstrapAuthKey = getenv("FENCEPOST_BOOTSTRAP_AUTH_KEY")
+	cfg.BootstrapInviteToken = getenv("FENCEPOST_BOOTSTRAP_INVITE_TOKEN")
+	cfg.BootstrapClusterName = envOr(getenv, "FENCEPOST_BOOTSTRAP_CLUSTER_NAME", "strata-dev")
 	if v := getenv("FENCEPOST_PLATFORM_ADMINS"); v != "" {
 		cfg.PlatformAdmins = splitList(v)
 	}
@@ -141,6 +147,9 @@ func ParseConfig(args []string, getenv func(string) string, errOut io.Writer) (C
 	fs.StringVar(&cfg.FirebaseJWKSURL, "firebase-jwks-url", cfg.FirebaseJWKSURL, "Firebase Auth JWT JWKS URL (default Google securetoken JWKS; env FENCEPOST_FIREBASE_JWKS_URL)")
 	fs.StringVar(&cfg.TransparencyKeyFile, "transparency-key-file", cfg.TransparencyKeyFile, "optional Ed25519 key file enabling the signed key transparency log (env FENCEPOST_TRANSPARENCY_KEY_FILE)")
 	fs.StringVar(&cfg.TransparencyLogFile, "transparency-log-file", cfg.TransparencyLogFile, "optional JSONL transparency log path (defaults to <key-file>.log; env FENCEPOST_TRANSPARENCY_LOG_FILE)")
+	fs.StringVar(&cfg.BootstrapAuthKey, "bootstrap-auth-key", cfg.BootstrapAuthKey, "optional reusable cluster connector auth key to create for tenant default at startup (env FENCEPOST_BOOTSTRAP_AUTH_KEY)")
+	fs.StringVar(&cfg.BootstrapInviteToken, "bootstrap-invite-token", cfg.BootstrapInviteToken, "optional long-lived invite token to create for tenant default at startup (env FENCEPOST_BOOTSTRAP_INVITE_TOKEN)")
+	fs.StringVar(&cfg.BootstrapClusterName, "bootstrap-cluster-name", cfg.BootstrapClusterName, "Strata cluster name attached to the bootstrap connector auth key (env FENCEPOST_BOOTSTRAP_CLUSTER_NAME)")
 	fs.StringVar(&platformAdminsFlag, "platform-admins", platformAdminsFlag, "comma-separated OIDC emails/subjects with platform admin role (env FENCEPOST_PLATFORM_ADMINS)")
 	fs.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "platform admin bearer token (env FENCEPOST_ADMIN_TOKEN)")
 	fs.StringVar(&cfg.Store, "store", cfg.Store, "control-plane store: memory, sqlite, monofs, or firestore (env FENCEPOST_STORE)")
@@ -222,6 +231,12 @@ func (c *Config) Validate() error {
 		}
 	default:
 		return fmt.Errorf("--store=%q is not supported (supported: memory, sqlite, monofs, firestore)", c.Store)
+	}
+	c.BootstrapAuthKey = strings.TrimSpace(c.BootstrapAuthKey)
+	c.BootstrapInviteToken = strings.TrimSpace(c.BootstrapInviteToken)
+	c.BootstrapClusterName = strings.TrimSpace(c.BootstrapClusterName)
+	if len(c.BootstrapClusterName) > 64 {
+		return fmt.Errorf("--bootstrap-cluster-name must be at most 64 characters")
 	}
 	c.TransparencyKeyFile = strings.TrimSpace(c.TransparencyKeyFile)
 	c.TransparencyLogFile = strings.TrimSpace(c.TransparencyLogFile)

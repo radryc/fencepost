@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1032,6 +1033,113 @@ func (d *Daemon) resolveRelayURL(nm *api.Netmap) string {
 	return "ws://" + hostPort + relay.Path
 }
 
+// Enroll performs invite/auth-key registration using the daemon's privileged
+// state directory (so unprivileged users can run `fencepost join` after the
+// package/service is installed).
+func (d *Daemon) Enroll(ctx context.Context, req api.IPCRequest) (api.DaemonStatus, error) {
+	if err := d.enrollRegister(ctx, req); err != nil {
+		return d.Status(), err
+	}
+	d.mu.Lock()
+	d.suspended = false
+	d.mu.Unlock()
+	// Drop any previous identity's sockets/engine and refresh immediately so
+	// the newly enrolled node comes up without restarting the service.
+	d.closeDataPlane()
+	d.closeMesh()
+	d.closePQ()
+	_ = d.refresh(ctx, true)
+	return d.Status(), nil
+}
+
+func (d *Daemon) enrollRegister(ctx context.Context, req api.IPCRequest) error {
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+	cfg, err := client.LoadConfig(d.paths.ConfigPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			cfg = &client.Config{}
+		} else {
+			return err
+		}
+	}
+	invite := strings.TrimSpace(req.Invite)
+	authKey := strings.TrimSpace(req.AuthKey)
+	if invite == "" && authKey == "" {
+		return errors.New("enroll requires an invite link or auth key")
+	}
+	controlURL := strings.TrimRight(strings.TrimSpace(req.ControlURL), "/")
+	var inviteToken, inviteTenant string
+	if invite != "" {
+		ref, err := client.ParseInvite(invite)
+		if err != nil {
+			return err
+		}
+		inviteToken = ref.Token
+		inviteTenant = ref.TenantID
+		if ref.ControlURL != "" {
+			controlURL = strings.TrimRight(ref.ControlURL, "/")
+		}
+	}
+	if controlURL == "" {
+		controlURL = strings.TrimRight(strings.TrimSpace(cfg.ControlURL), "/")
+	}
+	if controlURL == "" {
+		return errors.New("control URL is required (use a full fencepost:// invite link or --control-url)")
+	}
+	id, err := keys.LoadOrCreate(d.paths.KeysPath)
+	if err != nil {
+		return fmt.Errorf("load or create local keys: %w", err)
+	}
+	host := strings.TrimSpace(req.Hostname)
+	if host == "" {
+		host = strings.TrimSpace(cfg.Hostname)
+	}
+	if host == "" {
+		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+			host = strings.TrimSpace(h)
+		} else {
+			host = "fencepost"
+		}
+	}
+	osName := api.OSLinux
+	if runtime.GOOS == "windows" {
+		osName = api.OSWindows
+	}
+	regReq := &api.RegisterRequest{
+		TenantID:      inviteTenant,
+		NodeID:        id.NodeID,
+		Hostname:      host,
+		MachineKey:    id.MachinePublic,
+		NodeKey:       id.NodePublic,
+		DiscoKey:      id.DiscoPublic,
+		OS:            osName,
+		ClientVersion: version.Version,
+		InviteToken:   inviteToken,
+		AuthKey:       authKey,
+		Tags:          append([]string(nil), req.Tags...),
+	}
+	regCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	resp, err := client.New(controlURL, id).Register(regCtx, regReq)
+	cancel()
+	if err != nil {
+		return err
+	}
+	cfg.Enrolled = true
+	cfg.ControlURL = controlURL
+	cfg.TenantID = resp.TenantID
+	cfg.NetworkID = resp.NetworkID
+	cfg.NodeID = resp.NodeID
+	cfg.Hostname = resp.Hostname
+	cfg.IPv4 = resp.IPv4
+	cfg.Domain = resp.Domain
+	cfg.HeartbeatIntervalSeconds = resp.HeartbeatIntervalSeconds
+	cfg.MaxOfflineCacheHours = resp.MaxOfflineCacheHours
+	cfg.LastETag = ""
+	cfg.LastSync = time.Time{}
+	return client.SaveConfig(d.paths.ConfigPath, cfg)
+}
+
 func resolveExitNode(nm *api.Netmap, selected string) string {
 	selected = strings.TrimSpace(selected)
 	if nm == nil || selected == "" {
@@ -1496,6 +1604,12 @@ func (d *Daemon) handleIPC(ctx context.Context, req api.IPCRequest) api.IPCRespo
 			return api.IPCResponse{OK: false, Error: "not enrolled yet: run `fencepost join <invite-link>` first", Status: &st}
 		}
 		return api.IPCResponse{OK: true, Message: "mesh metadata refreshed; " + st.DataPlane, Status: &st}
+	case api.IPCCommandEnroll:
+		st, err := d.Enroll(ctx, req)
+		if err != nil {
+			return api.IPCResponse{OK: false, Error: d.formatError(err), Status: &st}
+		}
+		return api.IPCResponse{OK: true, Message: fmt.Sprintf("Enrolled %s in tenant %s", st.Hostname, st.TenantID), Status: &st}
 	case api.IPCCommandExitNodeUse:
 		target := strings.TrimSpace(req.Target)
 		if target == "" {

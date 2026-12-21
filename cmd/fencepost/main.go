@@ -40,6 +40,9 @@ Operator commands (platform admin token via --admin-token or FENCEPOST_ADMIN_TOK
   fencepost invite create <tenant> [--max-uses <N>] [--role member|tenant_admin] [--ttl 24h]
   fencepost invite list <tenant>
   fencepost invite revoke <tenant> <invite-id>
+  fencepost auth-key create <tenant> [--tags tag:a] [--cluster-name name] [--single-use]
+  fencepost auth-key list <tenant>
+  fencepost auth-key revoke <tenant> <key-id>
   fencepost device approve <user-code> --tenant <slug> [--network default]
 
 fencepost up flags:
@@ -105,6 +108,8 @@ func run(args []string) error {
 		return cmdTenant(args[1:])
 	case "invite":
 		return cmdInvite(args[1:])
+	case "auth-key", "authkey":
+		return cmdAuthKey(args[1:])
 	case "strata":
 		return cmdStrata(args[1:])
 	case "lb":
