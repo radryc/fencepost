@@ -18,7 +18,7 @@ Targeted runs:
 ```bash
 go test -v ./pkg/store ./pkg/control
 go test -v ./pkg/daemon ./pkg/wgengine
-go test -v ./pkg/magicdns ./pkg/nat ./pkg/disco
+go test -v ./pkg/meshdns ./pkg/nat ./pkg/disco
 go test -v ./pkg/policy ./pkg/filter ./pkg/tun ./pkg/ipc
 go test -v ./pkg/relay ./pkg/kernelwg ./pkg/transparency ./pkg/lbedge ./pkg/connector
 ```
@@ -28,15 +28,15 @@ go test -v ./pkg/relay ./pkg/kernelwg ./pkg/transparency ./pkg/lbedge ./pkg/conn
 | Package | Coverage |
 | --- | --- |
 | `pkg/auth` | Canonical Ed25519 request signing, timestamps, skew checks. |
-| `pkg/ipam` | IPv4 allocation, reserved MagicDNS IP skipping, pool exhaustion. |
+| `pkg/ipam` | IPv4 allocation, reserved MeshDNS IP skipping, pool exhaustion. |
 | `pkg/keys` | Key generation, persistence permissions, stable node ID derivation. |
 | `pkg/store` | Same conformance suite against in-memory, SQLite, MonoFS, and Firestore REST (fake endpoint) backends: quotas, concurrent race at cap, re-registration without double counting, ephemeral reaping (including persistence when quota rejects), revocation/key epoch, heartbeat punch popping, restart persistence, nonce replay, policy/DNS record versions, members, and device-auth records; Firestore optimistic-concurrency persistence across instances. |
 | `pkg/control` | Full HTTP lifecycle: health/well-known, tenant quotas, invites, auth keys, register, signed map/ETag/304, heartbeat, endpoints, punch delivery, policy validation, custom DNS records, revocation, suspended tenants, replay rejection, members/roles, device login flow, OIDC and Firebase bearer verification + tenant role authorization, subnet-route/exit-node validation, signed key-transparency log registration/revocation entries and verification, and bootstrap tenant/auth-key/invite creation for Strata `--vpn`. |
 | `pkg/client` | Invite link/token parsing, config/cache round-trip and permissions, invite validation. |
-| `pkg/magicdns` | A/AAAA/PTR/custom records, NXDOMAIN/NODATA, cache replacement, TTL, UDP and TCP serving. |
+| `pkg/meshdns` | A/AAAA/PTR/custom records, NXDOMAIN/NODATA, cache replacement, TTL, UDP and TCP serving. |
 | `pkg/ipc` | Unix socket permissions, stale socket cleanup, malformed requests, panic recovery, client calls. |
-| `pkg/daemon` | Enrollment/late enrollment (including daemon-side IPC enrollment so unprivileged users can run `fencepost join` after package/service install), heartbeat/netmap loop, offline cache restore, MagicDNS, events, revocation, down/up suspension, mesh ping/punch, data-plane engine wiring and graceful TUN failure, Strata cluster selection, exit-node selection/persistence, advertised endpoints, relay listener wiring, kernel fast-path wiring. |
-| `pkg/wgengine` | MagicSock endpoint discovery/STUN/probing/netmap updates, port fallback, full WireGuard packet exchange over MagicSock with in-memory TUNs, authenticated relay-tunneled WireGuard data path, advertised subnet/exit-node allowed IPs, ACL fail-closed behavior, kernel fast-path peer reconciliation with fake runner, engine OS/DNS error surfacing. |
+| `pkg/daemon` | Enrollment/late enrollment (including daemon-side IPC enrollment so unprivileged users can run `fencepost join` after package/service install), heartbeat/netmap loop, offline cache restore, MeshDNS, events, revocation, down/up suspension, mesh ping/punch, data-plane engine wiring and graceful TUN failure, Strata cluster selection, exit-node selection/persistence, advertised endpoints, relay listener wiring, kernel fast-path wiring. |
+| `pkg/wgengine` | MeshSock endpoint discovery/STUN/probing/netmap updates, port fallback, full WireGuard packet exchange over MeshSock with in-memory TUNs, authenticated relay-tunneled WireGuard data path, advertised subnet/exit-node allowed IPs, ACL fail-closed behavior, kernel fast-path peer reconciliation with fake runner, engine OS/DNS error surfacing. |
 | `pkg/nat` | STUN request/response parsing, XOR-MAPPED-ADDRESS/MAPPED-ADDRESS, NAT mapping classification, timeouts/cancellation, NAT-PMP map/unmap, UPnP IGD description/SOAP mapping, auto-mapper fallback. |
 | `pkg/disco` | NaCl-box Ping/Pong framing, tamper/wrong-key rejection, UDP server probing. |
 | `pkg/policy` | ACL schema validation, selector/port/group matching, rule ordering, default deny, fail-closed invalid policies. |
@@ -54,7 +54,7 @@ go test -v ./pkg/relay ./pkg/kernelwg ./pkg/transparency ./pkg/lbedge ./pkg/conn
 
 ## 2. Fast local end-to-end test (no root required)
 
-This exercises the control plane, SQLite persistence, invite enrollment, CLI/daemon IPC, MagicDNS wiring, mesh endpoint discovery, ping/punch initiation, down/up lifecycle, doctor, and revocation.
+This exercises the control plane, SQLite persistence, invite enrollment, CLI/daemon IPC, MeshDNS wiring, mesh endpoint discovery, ping/punch initiation, down/up lifecycle, doctor, and revocation.
 
 ```bash
 # Build binaries
@@ -113,7 +113,7 @@ Expected:
 - `status` shows connected, tenant/node/IPv4, peer list, advertised endpoints, last heartbeat/sync.
 - `ping beta` either reports `pong from ... via lan` if beta's daemon is running, or `punch initiated ...` when beta has no daemon/endpoints — proving the initiated-punch fallback.
 - `down` suspends the daemon and closes mesh/TUN; `up` reconnects and re-publishes endpoints.
-- `doctor` checks state, keys, configuration, control health, node auth, cache, daemon, data plane, split DNS, and MagicDNS.
+- `doctor` checks state, keys, configuration, control health, node auth, cache, daemon, data plane, split DNS, and MeshDNS.
 
 Test revocation/logout and SQLite persistence:
 
@@ -169,7 +169,7 @@ Run two daemons (one per enrolled state directory) on loopback UDP ports. Keep e
 /tmp/fencepost ping beta --ipc-socket /tmp/fp-test/a.sock
 ```
 
-Expected: both daemons publish loopback endpoints; `ping beta` succeeds directly with `via lan`; peer list shows `path=lan` and RTT. The automated tests additionally verify the full two-phase punch path (`TestDaemonTwoPhasePunchProbesBothPeers`) and WireGuard encryption over MagicSock (`TestEngineWireGuardDataPlaneOverMagicSock`).
+Expected: both daemons publish loopback endpoints; `ping beta` succeeds directly with `via lan`; peer list shows `path=lan` and RTT. The automated tests additionally verify the full two-phase punch path (`TestDaemonTwoPhasePunchProbesBothPeers`) and WireGuard encryption over MeshSock (`TestEngineWireGuardDataPlaneOverMeshSock`).
 
 ## 4. Privileged Linux TUN + routes + split-DNS test
 
@@ -189,15 +189,15 @@ Check status and OS state:
 
 ```bash
 sudo fencepost status
-# Expected: Data plane active, tun fp0, split DNS domains, routes, MagicDNS listening.
+# Expected: Data plane active, tun fp0, split DNS domains, routes, MeshDNS listening.
 
-ip -4 addr show fp0            # node mesh IPv4/32 and reserved MagicDNS IP/32 assigned
+ip -4 addr show fp0            # node mesh IPv4/32 and reserved MeshDNS IP/32 assigned
 ip link show fp0               # UP, mtu 1280
 ip route show | grep 100.120   # mesh route or per-peer /32 routes
 resolvectl status fp0          # DNS 100.120.0.53, domains fp.internal search + ~strata.*
 resolvectl query <peer>.fp.internal
 
-# The embedded resolver listens on the reserved MagicDNS IP/32 assigned to fp0:
+# The embedded resolver listens on the reserved MeshDNS IP/32 assigned to fp0:
 ss -lunp | grep 100.120.0.53
 ```
 
@@ -208,7 +208,7 @@ resolvconf -l
 # Look for fp0.fencepost containing nameserver 100.120.0.53 and search fp.internal
 ```
 
-On minimal systems with neither systemd-resolved nor `resolvconf`, fencepostd falls back to atomically managing `/etc/resolv.conf` (backup at `/etc/resolv.conf.fencepost.bak`) and restores the original on `down`/shutdown. It refuses to replace a symlink. In this mode MagicDNS forwards non-mesh DNS queries to the upstream nameservers captured from the original `/etc/resolv.conf`; queries for mesh suffixes always stay local.
+On minimal systems with neither systemd-resolved nor `resolvconf`, fencepostd falls back to atomically managing `/etc/resolv.conf` (backup at `/etc/resolv.conf.fencepost.bak`) and restores the original on `down`/shutdown. It refuses to replace a symlink. In this mode MeshDNS forwards non-mesh DNS queries to the upstream nameservers captured from the original `/etc/resolv.conf`; queries for mesh suffixes always stay local.
 
 Test `down` cleanup:
 
@@ -232,7 +232,7 @@ unshare -Urn bash -c '
 '
 ```
 
-This verifies real TUN creation, node/DNS `/32` addresses, mesh/CGNAT routes, MagicDNS binding/answers, and `down` cleanup without modifying the host network or DNS configuration.
+This verifies real TUN creation, node/DNS `/32` addresses, mesh/CGNAT routes, MeshDNS binding/answers, and `down` cleanup without modifying the host network or DNS configuration.
 
 ### CGNAT overlap handling test
 
@@ -422,7 +422,7 @@ Strata integration:
 ./bin/strata up --cluster existing --vpn --fencepost-url https://api.vpn.example.com
 ```
 
-`--vpn` enables the Strata chart's `fencepost` resources (SQLite control-plane Deployment/Service/PVC, bootstrap connector auth key + long-lived invite Secret, unprivileged connector Deployment with lb-edge sync/relay, kind/k3d NodePort mappings), skips the legacy `/etc/hosts` banner, and prints one `fencepost join "fencepost://..."` link. No manual curl/Secret/Helm steps are required. The client then runs `fencepost-setup.sh` / `fencepost-setup.exe`, pastes that link, and opens `http://guardian.strata.local` through MagicDNS.
+`--vpn` enables the Strata chart's `fencepost` resources (SQLite control-plane Deployment/Service/PVC, bootstrap connector auth key + long-lived invite Secret, unprivileged connector Deployment with lb-edge sync/relay, kind/k3d NodePort mappings), skips the legacy `/etc/hosts` banner, and prints one `fencepost join "fencepost://..."` link. No manual curl/Secret/Helm steps are required. The client then runs `fencepost-setup.sh` / `fencepost-setup.exe`, pastes that link, and opens `http://guardian.strata.local` through MeshDNS.
 
 Automated tests cover control bootstrap tenant/auth-key/invite creation, daemon IPC enroll, package build artifacts, and Strata CLI dry-run `--vpn` wiring. Live kind/k3d installs and Windows runtime steps require a machine with Docker/Windows as documented.
 
@@ -506,7 +506,7 @@ sudo /tmp/fencepostd --kernel-wireguard --kernel-listen-port 41820 --tun fp0 ...
 
 Expected:
 - Requires Linux, the `wireguard` kernel module, `ip`, and `wg`; `fencepostd` creates the kernel link, installs private key/listen port, syncs peers/allowed-IPs/endpoints/presigned keys (including PQ-PSK rotation and advertised subnet/exit routes), reuses the same TUN route/split-DNS planning, and deletes the link on shutdown.
-- Because kernel WireGuard owns the UDP socket, this mode disables the userspace MagicSock UDP discovery/hole-punching/PQ transport and the userspace receiver-side ACL filter; use the default userspace mode when NAT traversal, PQ transport, or receiver ACL filtering is required.
+- Because kernel WireGuard owns the UDP socket, this mode disables the userspace MeshSock UDP discovery/hole-punching/PQ transport and the userspace receiver-side ACL filter; use the default userspace mode when NAT traversal, PQ transport, or receiver ACL filtering is required.
 - Automated tests use an injectable command runner to verify link/peer/PSK/endpoint/removal/cleanup command reconciliation and daemon wiring. It has not been executed against a live kernel WireGuard module in CI; validate on a disposable Linux host/namespace.
 
 ## 13. Cross-platform builds
@@ -536,7 +536,7 @@ go test -race -count=10 ./pkg/wgengine -run TestEngineWireGuard
 - Windows service wrapper, named-pipe IPC transport, and Wintun creation are cross-compiled in CI/build checks, but Windows runtime behavior (NRPT split-DNS, Windows route configuration, service installation, firewall) is not yet tested end-to-end.
 - Real systemd-resolved D-Bus calls cannot be exercised without a running system bus; the `resolvconf` fallback is covered by tests and the D-Bus path should be validated on a systemd host as in section 4.
 - Direct managed `/etc/resolv.conf` fallback is unit-tested with temporary files (atomic backup/restore and symlink refusal); exercise it end-to-end only on a disposable host/namespace because it rewrites the resolver config while active.
-- Real TUN tests require root/CAP_NET_ADMIN and are not part of the unprivileged unit suite; the WireGuard data path is covered in userspace by `TestEngineWireGuardDataPlaneOverMagicSock`, and the TUN/route/DNS integration can be exercised in an unprivileged user+network namespace as shown in section 4.
+- Real TUN tests require root/CAP_NET_ADMIN and are not part of the unprivileged unit suite; the WireGuard data path is covered in userspace by `TestEngineWireGuardDataPlaneOverMeshSock`, and the TUN/route/DNS integration can be exercised in an unprivileged user+network namespace as shown in section 4.
 - Firestore store: the adapter persists a compact transactional state document (`fencepost/state`) with optimistic `updateTime` preconditions/retries; per-collection Firestore documents/schema splitting and a live Cloud Firestore/emulator run are not exercised in CI (automated tests use a fake Firestore REST server). Firebase popup login is implemented in the static console via runtime config/dynamic SDK loading; automated tests verify token verification/roles but not a real browser popup/Google IdP.
 - Relay fallback is covered by protocol/auth/ACL/full WireGuard-over-relay tests and daemon/connector listener wiring; live Cloudflare Tunnel/ingress and multi-relay topologies are not exercised. The relay rate limiter is a simple per-session token bucket, not a global multi-tenant quota.
 - Exit nodes/subnet routes are verified at plan, WireGuard allowed-IP, daemon config/IPC, and control validation layers; actual OS default-route replacement via the `0.0.0.0/1`+`128.0.0.0/1` rules should be validated on a privileged test host/namespace. Traffic to private RFC1918 ranges while an exit node is active is not specially excluded by route policy.

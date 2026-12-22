@@ -1,4 +1,4 @@
-# Fencepost — P2P Mesh VPN & MagicDNS Design Document
+# Fencepost — P2P Mesh VPN & MeshDNS Design Document
 
 > **Status:** Design / Pre-implementation
 > **Repository:** `github.com/radryc/fencepost`
@@ -9,7 +9,7 @@
 
 ## 1. Executive Summary & Problem Statement
 
-**Fencepost** is a zero-config, Tailscale-like **peer-to-peer (P2P)** mesh VPN and split MagicDNS control/data plane built specifically for **Strata** and standalone Linux/Windows networks. Users install one lightweight native package, run `fencepost up`, authenticate in a browser, and immediately reach both their personal devices and Strata clusters **directly peer-to-peer** over the internet or local LAN with working DNS names — no manual port-forwarding, no `/etc/hosts` editing, no firewall wrestling, and **zero VPN data routed through the cloud**.
+**Fencepost** is a zero-config **peer-to-peer (P2P)** mesh VPN and split MeshDNS control/data plane built specifically for **Strata** and standalone Linux/Windows networks. Users install one lightweight native package, run `fencepost up`, authenticate in a browser, and immediately reach both their personal devices and Strata clusters **directly peer-to-peer** over the internet or local LAN with working DNS names — no manual port-forwarding, no `/etc/hosts` editing, no firewall wrestling, and **zero VPN data routed through the cloud**.
 
 ### Concrete Strata Networking Pain Points
 
@@ -28,7 +28,7 @@ Strata's existing setup documentation exposes several friction points that repea
 - **Minimal, scale-to-zero cloud operations**: When deployed on serverless cloud (e.g., Firebase/GCP Cloud Run + Firestore), the control plane is strictly stateless and on-demand (`min-instances=0`, no GCE VMs, no persistent streams). Clients cache netmaps locally on disk (bounded by `maxOfflineCacheHours`) so established meshes and LAN connections keep working even when the control plane is temporarily offline.
 - **Works everywhere (LAN + Internet NAT traversal)**: Prefers direct LAN UDP when peers share a local subnet, uses UPnP / NAT-PMP / PCP automatic port mapping where available, and performs public-STUN + two-phase synchronized Disco UDP hole punching across internet NATs.
 - **One-command setup on all target OSes**: Native `.deb` (Ubuntu), `.rpm` with SELinux + `firewalld` support (Fedora), and signed `.msi` / `winget` with Wintun + NRPT (Windows).
-- **Eliminate `/etc/hosts` and `port-forward` for Strata**: Embedded MagicDNS (`100.120.0.53`, chosen inside `100.120.0.0/13` to coexist cleanly with Tailscale) resolves peer names and `*.strata.local` / `*.<cluster>.strata.internal` directly to an unprivileged `fencepost-connector` pod inside Kubernetes.
+- **Eliminate `/etc/hosts` and `port-forward` for Strata**: Embedded MeshDNS (`100.120.0.53`, chosen inside `100.120.0.0/13` to avoid common LAN and overlay ranges) resolves peer names and `*.strata.local` / `*.<cluster>.strata.internal` directly to an unprivileged `fencepost-connector` pod inside Kubernetes.
 - **Multi-cluster Strata peering**: Allow remote Guardian pushers, `atlas-agent`, and MonoFS clients to dial cluster services over stable VPN IPs instead of exposed NodePorts.
 - **Bring-your-own control plane (zero hardcoded cloud/DNS)**: No DNS domain, cloud project ID, or control URL is compiled into any binary. Every operator supplies their own control plane at startup — either on their own serverless cloud (reference: Firebase/GCP + any DNS provider) or fully self-hosted (`--store=sqlite|monofs` + OIDC).
 - **Accounts / tenants & endpoint quotas**: Hard-isolated tenant accounts with operator-configurable `maxEndpoints` (`Y`) caps per tenant, enforced atomically at registration with zero steady-state cloud overhead. Single-user / local `strata up --vpn` setups use an automatic `default` tenant transparently.
@@ -49,7 +49,7 @@ Fencepost is designed so everyday users never need to know what WireGuard, STUN,
 - **Cloud-hosted VPN data relays**: Fencepost intentionally does **not** operate always-on cloud relay VMs. For rare mutually-incompatible symmetric NATs or UDP-blocked firewalls, users can optionally designate their own reachable peer as a hop (`--relay-peer`, e.g., a personal VPS or reachable Strata node).
 - Full-tunnel consumer VPN / commercial exit-node anonymity network (optional subnet routing and opt-in self-managed exit nodes are later phases).
 - Kernel-space WireGuard fast-path (v1 standardizes on `wireguard-go` for cross-platform consistency and zero-dependency installs; kernel `wg` fast-path on Linux is Phase 4).
-- Android, macOS, and iOS clients (Android is planned for Phase 5 via `VpnService` + `gomobile`; architecture keeps `pkg/tun` and `MagicSock` portable for future expansion).
+- Android, macOS, and iOS clients (Android is planned for Phase 5 via `VpnService` + `gomobile`; architecture keeps `pkg/tun` and `MeshSock` portable for future expansion).
 - Replacing Strata's application-layer Authentik OIDC or compiled access policy (`/.access/compiled/policy.json`). Fencepost provides the private network reachability and L3/L4 ACL boundary; Strata keeps its own L7 RBAC.
 - Custom browser-only WebRTC data plane (native daemon handles packets cleanly for all apps, CLIs, IDEs, and browsers).
 
@@ -113,11 +113,11 @@ flowchart TB
 
 | Component | Binary / Artifact | Runtime Location | Responsibility |
 | --- | --- | --- | --- |
-| **Client Daemon** | `fencepostd` | Windows Service / Linux `systemd` | Owns TUN/Wintun device, `wireguard-go` engine, `MagicSock` (LAN + UPnP/NAT-PMP + STUN/Disco two-phase hole punching), optional user-owned `--relay-peer` / `/v1/relay/ws` fallback, MagicDNS (`100.120.0.53:53`), receiver-side ACL filter, local netmap cache, OS route/DNS config, local IPC server. |
+| **Client Daemon** | `fencepostd` | Windows Service / Linux `systemd` | Owns TUN/Wintun device, `wireguard-go` engine, `MeshSock` (LAN + UPnP/NAT-PMP + STUN/Disco two-phase hole punching), optional user-owned `--relay-peer` / `/v1/relay/ws` fallback, MeshDNS (`100.120.0.53:53`), receiver-side ACL filter, local netmap cache, OS route/DNS config, local IPC server. |
 | **CLI** | `fencepost` | User `PATH` (unprivileged) | Talks to `fencepostd` over local Unix socket / Named Pipe (`up`, `down`, `status`, `ping`, `netcheck`, `login`, `strata use`). Control-server switching/joining requires OS elevation (`sudo`/UAC). |
 | **Control Plane** | `fencepost-control` | User's scale-to-zero Cloud Run / Functions v2 or self-hosted container | Stateless, short-lived HTTPS API: device auth, invites, node registration, IPAM (`100.120.0.0/13`, configurable via `--cidr`), conditional `ETag`/`304` materialized netmap pulls, presence/status heartbeats with atomic punch-signal delivery, ACL policy, auth keys. **Zero VPN payload traffic; zero GCE VMs.** |
 | **Cluster Gateway** | `fencepost-connector` | Kubernetes pod in `strata` namespace | Unprivileged `gvisor/netstack` VPN peer (`tag:strata-cluster`, persistent identity via Secret/PVC). Proxies direct P2P WireGuard traffic into cluster Ingress, `lb-edge`, and internal Strata services; serves optional authenticated TCP/443 WebSocket relay fallback (`/v1/relay/ws`). |
-| **Web Console** | Static SPA | Firebase Hosting or any static host (`https://vpn.<your-domain>`) | Browser login, device approval, invites, node inventory, auth keys, MagicDNS/Strata cluster view, ACL policy editor. Reads runtime `/config.json`. |
+| **Web Console** | Static SPA | Firebase Hosting or any static host (`https://vpn.<your-domain>`) | Browser login, device approval, invites, node inventory, auth keys, MeshDNS/Strata cluster view, ACL policy editor. Reads runtime `/config.json`. |
 
 ### Zero Hardcoded Configuration (Runtime-Only Plumbing)
 
@@ -237,20 +237,20 @@ For step-by-step provisioning instructions and cost estimates, see [cloud-setup.
 
 | Range / Address | Standard | Purpose |
 | --- | --- | --- |
-| `100.120.0.0/13` | Sub-range of RFC 6598 (`100.64.0.0/10`) | Default IPv4 mesh address pool (`100.120.0.1` – `100.127.255.254`, configurable per network via `--cidr`). Avoids RFC 1918 LANs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), Docker/kind bridges, **and Tailscale's typical `100.64.x.y–100.119.x.y` range** so both meshes can run side by side. |
-| `100.120.0.53` | Reserved inside `100.120.0.0/13` | Local embedded MagicDNS resolver (`100.120.0.53:53`) intercepted inside `fencepostd`. Never routed onto the wire and never collides with Tailscale's `100.100.100.100`. |
-| `fd46:706f:7374::/48` | RFC 4193 (ULA) | Fencepost-specific IPv6 mesh address space (enabled in Phase 2/3 alongside dual-stack endpoints). Distinct from Tailscale's `fd7a:115c:a1e0::/48`. |
-| `UDP 41820` | Default listen port | Distinct from Tailscale (`41641`) and standard WireGuard (`51820`), with automatic fallback to an ephemeral UDP port if already in use. |
+| `100.120.0.0/13` | Sub-range of RFC 6598 (`100.64.0.0/10`) | Default IPv4 mesh address pool (`100.120.0.1` – `100.127.255.254`, configurable per network via `--cidr`). Avoids RFC 1918 LANs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), Docker/kind bridges, and common overlay-VPN ranges (`100.64.0.0/10`), so multiple meshes can run side by side. |
+| `100.120.0.53` | Reserved inside `100.120.0.0/13` | Local embedded MeshDNS resolver (`100.120.0.53:53`) intercepted inside `fencepostd`. Never routed onto the wire and reserved inside the mesh range. |
+| `fd46:706f:7374::/48` | RFC 4193 (ULA) | Fencepost-specific IPv6 mesh address space (enabled in Phase 2/3 alongside dual-stack endpoints). Dedicated ULA space for Fencepost. |
+| `UDP 41820` | Default listen port | Non-standard WireGuard port chosen to avoid common defaults, with automatic fallback to an ephemeral UDP port if already in use. |
 
-- **IPv4 allocator safety:** `nextIPv4Cursor` explicitly skips network/broadcast addresses and the reserved MagicDNS IP (`100.120.0.53`), wrapping and probing for unused addresses when slots are freed.
-- **ISP CGNAT & routing-loop exclusion:** On startup and network changes, `fencepostd` inspects physical/uplink interfaces for any prefix overlapping `100.120.0.0/13` (e.g., ISP, cellular, or Starlink CGNAT), excludes those local uplink prefixes from the TUN route table, and binds/marks `MagicSock` UDP and control-plane HTTPS sockets (`SO_MARK` on Linux, `IP_UNICAST_IF` on Windows) so encrypted transport traffic never loops back into `fp0`/Wintun.
+- **IPv4 allocator safety:** `nextIPv4Cursor` explicitly skips network/broadcast addresses and the reserved MeshDNS IP (`100.120.0.53`), wrapping and probing for unused addresses when slots are freed.
+- **ISP CGNAT & routing-loop exclusion:** On startup and network changes, `fencepostd` inspects physical/uplink interfaces for any prefix overlapping `100.120.0.0/13` (e.g., ISP, cellular, or Starlink CGNAT), excludes those local uplink prefixes from the TUN route table, and binds/marks `MeshSock` UDP and control-plane HTTPS sockets (`SO_MARK` on Linux, `IP_UNICAST_IF` on Windows) so encrypted transport traffic never loops back into `fp0`/Wintun.
 
-### Tunnel Engine (`wireguard-go` + `MagicSock`)
+### Tunnel Engine (`wireguard-go` + `MeshSock`)
 
-`fencepostd` embeds `golang.zx2c4.com/wireguard/device` (`wireguard-go`) and replaces its default UDP socket binding with a custom `MagicSock` implementing `conn.Bind`:
+`fencepostd` embeds `golang.zx2c4.com/wireguard/device` (`wireguard-go`) and replaces its default UDP socket binding with a custom `MeshSock` implementing `conn.Bind`:
 
 - **MTU:** Default `1280` bytes (safe minimum for IPv6, PPPoE, cellular, and nested container overlays without triggering PMTUD blackholes). Configurable via `--mtu` for high-throughput LAN links.
-- **Direct Keepalives & Roaming:** Lightweight WireGuard/Disco keepalives travel strictly P2P to maintain NAT pinholes only while a peer session is active. When a laptop changes networks (e.g., home Wi-Fi -> office Ethernet -> hotspot), `MagicSock` detects the interface/STUN IP change (debounced ≥5s), sends one `POST /v1/tenants/{tenantId}/nodes/{id}/endpoints` update to `fencepost-control`, and immediately re-punches direct UDP to active peers.
+- **Direct Keepalives & Roaming:** Lightweight WireGuard/Disco keepalives travel strictly P2P to maintain NAT pinholes only while a peer session is active. When a laptop changes networks (e.g., home Wi-Fi -> office Ethernet -> hotspot), `MeshSock` detects the interface/STUN IP change (debounced ≥5s), sends one `POST /v1/tenants/{tenantId}/nodes/{id}/endpoints` update to `fencepost-control`, and immediately re-punches direct UDP to active peers.
 
 ### Strict P2P Path Selection Priority
 
@@ -271,7 +271,7 @@ Both peer-hop forwarding (`--relay-peer`) and `fencepost-connector`'s TCP/443 We
 
 - **Authentication:** On connect, the client proves identity with a signed Ed25519 `MachineKey` challenge-response (or a short-lived control-plane-signed relay ticket). Relays verify tenant membership and ACL eligibility before forwarding to any destination `NodeKey`.
 - **Framing:** Length-prefixed binary frames carrying `[dstNodeKey (32B) | wireguardCiphertext]` (max payload `64 KiB`, opaque ciphertext — the relay never decrypts traffic).
-- **Guardrails & keepalives:** Per-peer rate/bandwidth quotas prevent noisy-neighbor exhaustion. WebSocket relay connections send `30s` ping/pong keepalives (well under Cloudflare's 100s idle timeout). Because TCP-over-TCP tunneling can degrade throughput under packet loss, `MagicSock` continues attempting direct P2P UDP upgrades in the background and switches back automatically when a direct path succeeds.
+- **Guardrails & keepalives:** Per-peer rate/bandwidth quotas prevent noisy-neighbor exhaustion. WebSocket relay connections send `30s` ping/pong keepalives (well under Cloudflare's 100s idle timeout). Because TCP-over-TCP tunneling can degrade throughput under packet loss, `MeshSock` continues attempting direct P2P UDP upgrades in the background and switches back automatically when a direct path succeeds.
 
 ```mermaid
 sequenceDiagram
@@ -361,17 +361,17 @@ Standard WireGuard uses Curve25519 (`Noise_IKpsk2`), which is vulnerable to futu
 
 ### Honest Cryptographic Boundaries
 
-1. **Initial Key Distribution Trust:** In v1, peers learn each other's `NodeKey` and `PQPublicKey` from `fencepost-control` (TOFU / control-plane-trusted). A fully compromised control plane could attempt a key-substitution attack during initial enrollment. Mitigation path (Phase 4): optional append-only signed key transparency log / node-key pinning verified out-of-band (similar to Tailscale Network Lock).
+1. **Initial Key Distribution Trust:** In v1, peers learn each other's `NodeKey` and `PQPublicKey` from `fencepost-control` (TOFU / control-plane-trusted). A fully compromised control plane could attempt a key-substitution attack during initial enrollment. Mitigation path (Phase 4): optional append-only signed key transparency log / node-key pinning verified out-of-band (independent key-transparency witnesses).
 2. **Strict P2P NAT Boundaries:** Without a cloud-hosted relay, two peers behind **both** strict symmetric NAT (hard-to-hard) or an outbound-UDP-blocking corporate firewall cannot establish a direct UDP session automatically. Mitigations in Fencepost: UPnP/NAT-PMP/PCP auto-mapping, IPv6 direct connectivity (when available), birthday-paradox hole punching (hard-to-easy), clear `fencepost netcheck` diagnostics, and optional user-owned `--relay-peer` forwarding (e.g., routing through the user's own reachable VPS/cluster).
 3. **Userspace Throughput:** `wireguard-go` avoids kernel driver installation issues and unifies Windows/Linux/Kubernetes code paths, delivering strong throughput (hundreds of Mbps to multi-Gbps on modern CPUs with GSO/GRO tuning), though still slightly below Linux kernel WireGuard at 10 Gbps+ line rates. Kernel fast-path is deferred to Phase 4.
 
 ---
 
-## 6. MagicDNS & Strata Integration
+## 6. MeshDNS & Strata Integration
 
-### Embedded Split MagicDNS (`100.120.0.53:53`)
+### Embedded Split MeshDNS (`100.120.0.53:53`)
 
-Every `fencepostd` instance runs an in-process DNS responder bound to the virtual IP `100.120.0.53:53` (distinct from Tailscale's `100.100.100.100:53`). The OS is configured with **strict split-DNS** — only Fencepost and Strata domains are routed to `100.120.0.53`. Public domains (`google.com`, `github.com`, `example.com`, corporate internal zones) continue to use the host's normal DNS resolver untouched.
+Every `fencepostd` instance runs an in-process DNS responder bound to the virtual IP `100.120.0.53:53` . The OS is configured with **strict split-DNS** — only Fencepost and Strata domains are routed to `100.120.0.53`. Public domains (`google.com`, `github.com`, `example.com`, corporate internal zones) continue to use the host's normal DNS resolver untouched.
 
 #### Naming Hierarchy
 
@@ -414,12 +414,12 @@ Strata's Helm chart enforces portability: **no `hostPath`, no `hostNetwork`, no 
 
 Fencepost is validated against Strata's existing L4 traffic plane (`lb/pkg/registry/server.go`, `lb/pkg/registry/state.go`, `lb/pkg/model/types.go`, and `strata/deploy/helm/strata/files/partitions/lb.yaml`):
 
-- **Coexistence & zero-impact guarantee:** `fencepost-connector` and `lb-edge` operate on separate layers and do not conflict. `fencepost-connector` owns encrypted P2P L3/L4 VPN transport and MagicDNS, while `lb-edge` continues to own Strata's service registry, dynamic port allocator (`10000–60000` plus pinned ports `3000`, `8080`, `8082`, `8083`, `8090`, `9090`, `18080`, `28088`), round-robin TCP proxy, passive circuit breaker (3 consecutive dial failures), KVS-backed drain controller, and Prometheus/OTLP metrics. Existing `lb.strata.local` (`lb-edge:18081`) and `<port>.lb.strata.local` Ingress routes keep working unmodified.
+- **Coexistence & zero-impact guarantee:** `fencepost-connector` and `lb-edge` operate on separate layers and do not conflict. `fencepost-connector` owns encrypted P2P L3/L4 VPN transport and MeshDNS, while `lb-edge` continues to own Strata's service registry, dynamic port allocator (`10000–60000` plus pinned ports `3000`, `8080`, `8082`, `8083`, `8090`, `9090`, `18080`, `28088`), round-robin TCP proxy, passive circuit breaker (3 consecutive dial failures), KVS-backed drain controller, and Prometheus/OTLP metrics. Existing `lb.strata.local` (`lb-edge:18081`) and `<port>.lb.strata.local` Ingress routes keep working unmodified.
 - **Optional dynamic port sync (`--lb-registry`, zero changes required to `lb-edge`):** When enabled, `fencepost-connector` polls `lb-edge`'s existing registry API every `2s` (matching `LB_SYNC_EVERY`):
   - HTTP `GET http://lb-edge.<ns>.svc.cluster.local:18081/services` returning `model.Snapshot` (`account`, `service_name`, `protocol`, `description`, `external_port`, `backends`), **or**
   - gRPC `DiscoveryRegistry.ListServices` on `lb-edge.<ns>.svc.cluster.local:15051`
   - Optional `Authorization: Bearer <LB_REGISTRY_TOKEN>` (matching `BearerAuthUnaryInterceptor` / `authMiddleware`; unauthenticated in local dev stacks).
-  - **Zero cloud control-plane churn:** Because wildcard `*.lb.strata.local` and cluster aliases already resolve locally via MagicDNS to the connector's single VPN IP, `lb-edge` port allocations and deregistrations stay 100% in-cluster with zero Firestore or control-plane writes.
+  - **Zero cloud control-plane churn:** Because wildcard `*.lb.strata.local` and cluster aliases already resolve locally via MeshDNS to the connector's single VPN IP, `lb-edge` port allocations and deregistrations stay 100% in-cluster with zero Firestore or control-plane writes.
 - **Data-plane forwarding (preserves drains & circuit breakers):**
   - **L4 TCP/gRPC dynamic listeners:** For each allocated `external_port` in the `lb-edge` snapshot, `fencepost-connector` dynamically opens TCP listener `:<external_port>` on its `gvisor/netstack` VPN IP and proxies raw TCP into **`lb-edge`'s proxy listener** (never bypassing `lb-edge` directly to backend pods). This preserves `lb-edge` round-robin balancing, circuit breaking, KVS drains, PROXY v1 headers, and metrics. When `lb-edge` releases a port, `fencepost-connector` drains active connections and closes the listener.
   - **L7 HTTP/SNI convenience routing:** On VPN port `:80`, `fencepost-connector` inspects HTTP `Host` headers to route `<port>.lb.strata.local` and `<service_name>.lb.strata.local` directly to `lb-edge`'s allocated `external_port` — making dynamically allocated ports (`10000–60000`) immediately reachable over HTTP without editing `Ingress/strata-lb-ports` or `.Values.lb.portHosts`. On `:443`, `fencepost-connector` uses SNI passthrough only for routes flagged `TLS: true` in `lb-edge` metadata (no MITM termination).
@@ -538,7 +538,7 @@ fencepost up [flags]
   --control-url string        Set/override control plane URL (auto-discovers /.well-known/fencepost; requires elevation to switch)
   --auth-key-file string      Non-interactive enrollment from file (or FENCEPOST_AUTH_KEY env; preferred over CLI flags to avoid history/cmdline leaks)
   --auth-key string           Non-interactive enrollment (legacy/CI shorthand)
-  --hostname string           Override node name in MagicDNS
+  --hostname string           Override node name in MeshDNS
   --advertise-tags strings    Request ACL tags (validated against policy tagOwners; tagged nodes drop user ownership)
   --stun strings              Override STUN servers (default public Cloudflare/Google STUN)
   --relay-peer string         Optional user-owned peer node for incompatible symmetric NATs
@@ -551,7 +551,7 @@ fencepost logout              Revoke current node session and clear local machin
 fencepost ping <node|ip>      Send direct P2P Disco ping and report latency
 fencepost netcheck            Probe STUN, NAT mapping type, UPnP/NAT-PMP, IPv4/IPv6
 fencepost strata list         List reachable Strata cluster connectors
-fencepost strata use <name>   Point *.strata.local MagicDNS to the specified cluster
+fencepost strata use <name>   Point *.strata.local MeshDNS to the specified cluster
 fencepost lb list             Show live lb-edge allocated ports, protocols, and VPN endpoints
 fencepost lb forward [--port N]  Mirror lb-edge allocated port(s) on local 127.0.0.1:<port> over VPN
 fencepost tenant create <slug> --max-endpoints <Y>   Create a tenant with endpoint cap Y (platform_admin)
@@ -570,7 +570,7 @@ fencepost version             Show binary version, commit, and platform details
 
 Fencepost supports strict multi-tenant **accounts / tenants** where operators specify a hard cap `maxEndpoints` (`Y`) per tenant `X`:
 
-- **Hierarchy & hard isolation:** `Tenant (Account)` -> `Network(s)` (default `1` per tenant for plug-and-play simplicity) -> `Endpoints (Nodes)`. Tenants are strictly isolated: peers in Tenant A never receive keys, IPs, MagicDNS records, or netmaps from Tenant B.
+- **Hierarchy & hard isolation:** `Tenant (Account)` -> `Network(s)` (default `1` per tenant for plug-and-play simplicity) -> `Endpoints (Nodes)`. Tenants are strictly isolated: peers in Tenant A never receive keys, IPs, MeshDNS records, or netmaps from Tenant B.
 - **Roles (RBAC):**
   - `platform_admin` (configured at startup via `--platform-admins` / `FENCEPOST_PLATFORM_ADMINS`): creates/suspends/deletes tenants and sets `maxEndpoints` (`Y`).
   - `tenant_admin`: manages members, ACLs, auth keys, invites, and revokes devices inside their own tenant; can view quota usage (`used / limit`), but **cannot raise their own `maxEndpoints`**.
@@ -621,9 +621,9 @@ Base URL: `https://api.vpn.<your-domain>` (user-configured at startup; also reac
 | `POST /v1/tenants/{tenantId}/nodes/{id}/heartbeat` | `MachineKey` signature | Every **120s** idle (2s fast-poll) | Hot path. Updates `presence/{nodeId}` **without bumping `netmapVersion`**; atomically pops `pendingPunches`, lazily extends ephemeral `leaseExpiresAt` when `<50%` remains, and returns current `keyEpoch`/`netmapVersion`/`policyVersion` + `revoked`. |
 | `POST /v1/tenants/{tenantId}/nodes/{id}/endpoints` | `MachineKey` signature | **Only on IP/NAT change** (≥5s debounce) | Updates node's LAN/WAN reflexive endpoints, bumps `netmapVersion`, and rebuilds `snapshots/latest`. Never called on heartbeats. |
 | `POST /v1/tenants/{tenantId}/nodes/{id}/punch` | `MachineKey` signature | Missing direct path / `punchAck` | ACL-checked and rate-limited. Appends a bounded entry (120s expiry, max 8) to the target's `presence.pendingPunches`, popped atomically on the target's next heartbeat. |
-| `GET /v1/tenants/{tenantId}/networks/{id}/policy` | `tenant_admin` | Console load | Reads the network's declarative ACL / MagicDNS policy JSON. |
+| `GET /v1/tenants/{tenantId}/networks/{id}/policy` | `tenant_admin` | Console load | Reads the network's declarative ACL / MeshDNS policy JSON. |
 | `PUT /v1/tenants/{tenantId}/networks/{id}/policy` | `tenant_admin` | Policy edit | Validates, saves, bumps `policyVersion`, and rebuilds `snapshots/latest` so peers pick up changes on next pull. |
-| `GET / POST / DELETE /v1/tenants/{tenantId}/networks/{id}/dns-records[/{recordId}]` | `tenant_admin` | On demand | Manages custom MagicDNS overrides and rebuilds `snapshots/latest`. |
+| `GET / POST / DELETE /v1/tenants/{tenantId}/networks/{id}/dns-records[/{recordId}]` | `tenant_admin` | On demand | Manages custom MeshDNS overrides and rebuilds `snapshots/latest`. |
 | `GET / POST / DELETE /v1/tenants/{tenantId}/networks/{id}/auth-keys[/{keyId}]` | `tenant_admin` | On demand | Lists, creates, or revokes reusable/single-use pre-auth keys (ephemeral or persistent, scoped tags, expiry). Stores **SHA-256 hash only**. |
 | `DELETE /v1/tenants/{tenantId}/nodes/{id}` | `tenant_admin`, Owner, or node `MachineKey` | On revoke / `logout` | Revokes node, atomically decrements `activeEndpointCount`, bumps `netmapVersion` and `keyEpoch`, and rebuilds `snapshots/latest` so all honest peers evict its `NodeKey`. |
 | `GET /healthz` | Anonymous | Health check | Liveness / readiness check for Cloud Run & self-hosted deployments. |
@@ -709,7 +709,7 @@ tenants/{tenantId}/presence/{nodeId}
 tenants/{tenantId}/nodes/{nodeId}
   networkId: string
   ownerUid: string               # empty if tagged server/cluster key
-  hostname: string               # MagicDNS label (unique per network)
+  hostname: string               # MeshDNS label (unique per network)
   ipv4: string                   # e.g. "100.120.0.14"
   ipv6: string                   # reserved ULA inside fd46:706f:7374::/48
   machineKey: string             # base64 Ed25519 public key
@@ -829,10 +829,10 @@ fencepost/
     fencepost-connector/        # Unprivileged Kubernetes gateway (gvisor/netstack)
   pkg/
     api/                        # Shared wire types (netmap, endpoints, punch, policy, IPC)
-    wgengine/                   # wireguard-go wrapper, MagicSock (conn.Bind), peer-hop, PQ-PSK hook
+    wgengine/                   # wireguard-go wrapper, MeshSock (conn.Bind), peer-hop, PQ-PSK hook
     nat/                        # Public STUN client, UPnP/NAT-PMP/PCP mapper, hole-punch engine
     disco/                      # NaCl-box direct UDP NAT probe protocol (Ping, Pong)
-    magicdns/                   # Embedded 100.120.0.53:53 split-DNS server
+    meshdns/                   # Embedded 100.120.0.53:53 split-DNS server
     lbedge/                     # lb-edge /services + gRPC ListServices client & dynamic listener reconciler
     filter/                     # Stateful receiver-side L3/L4 ACL engine
     tun/                        # Platform TUN/Wintun/netstack + OS route/DNS adapters
@@ -858,7 +858,7 @@ fencepost/
 ### Core Tech Stack
 
 - **Language:** Go `1.26` (aligning with `github.com/radryc/tlsx` and native `crypto/mlkem`).
-- **WireGuard, NAT & TUN:** `golang.zx2c4.com/wireguard` (`wireguard-go`; evaluate Tailscale's fork for GSO/GRO batching), `golang.zx2c4.com/wintun` (Windows), `gvisor.dev/gvisor/pkg/tcpip` (build-tag isolated to `cmd/fencepost-connector` so Windows/Android builds stay lightweight), `github.com/vishvananda/netlink` (Linux).
+- **WireGuard, NAT & TUN:** `golang.zx2c4.com/wireguard` (`wireguard-go`; evaluate upstream forks and optimizations for GSO/GRO batching), `golang.zx2c4.com/wintun` (Windows), `gvisor.dev/gvisor/pkg/tcpip` (build-tag isolated to `cmd/fencepost-connector` so Windows/Android builds stay lightweight), `github.com/vishvananda/netlink` (Linux).
 - **Transport TLS:** `github.com/radryc/tlsx` (`STRATA_TLS_PQC=preferred|required`).
 - **Cloud & Local Stores:** `firebase.google.com/go/v4`, `cloud.google.com/go/firestore`, and pure-Go **`modernc.org/sqlite`** (zero CGO for clean cross-compilation).
 - **Web Console:** React + Vite + TypeScript + Firebase JS SDK (deployed to Firebase Hosting).
@@ -869,15 +869,15 @@ fencepost/
 | Phase | Scope | Exit Criteria |
 | --- | --- | --- |
 | **Phase 0: Foundations & Cloud Bootstrap** | Repo scaffold (`go.mod`, CI), runtime-only config loader (`FENCEPOST_*` / `--control-url`), parameterized Firebase/Cloud Run + DNS reference templates (`min-instances=0`, **no GCE VMs**). | `https://api.vpn.<your-domain>/healthz` responds cleanly on a user-provisioned project; scales to zero when idle; zero hardcoded domains/project IDs in source. |
-| **Phase 1: Core P2P Mesh MVP** | `fencepost-control` (`/.well-known/fencepost`, multi-tenant accounts + atomic `maxEndpoints` quota enforcement, Ed25519 `MachineKey` request signing, device auth + invites, Firestore store with materialized `snapshots/latest` + warm cache, conditional `ETag`/`304` netmap pulls, 120s presence heartbeat with embedded atomic-pop `pendingPunches`), `fencepostd` + `fencepost` CLI (`join <invite>`, first-run prompt `up`, `doctor`, `tenant`, `wireguard-go`, `MagicSock` on `100.120.0.0/13` / UDP `41820` + CGNAT uplink exclusion, LAN + UPnP/NAT-PMP + two-phase STUN/Disco hole punching, local cached netmap) on **Ubuntu, Fedora, and Windows**. | Windows, Ubuntu, and Fedora join via 1-paste `fencepost join <invite>` or `fencepost up`, coexist cleanly with Tailscale, connect directly P2P over LAN (even offline within cache TTL), enforce tenant `maxEndpoints` atomically, and hole-punch via two-phase rendezvous with zero control-plane VPN payload traffic. |
-| **Phase 2: MagicDNS, Strata Gateway, SQLite, ACLs & Web Console** | Embedded `100.120.0.53` split-DNS (`systemd-resolved` + Windows NRPT + search suffix + `doctor` checks for `nsswitch`/DoH), **pure-Go `--store=sqlite` (`modernc.org/sqlite`) + `--auth-mode=invite|oidc`**, **baseline receiver-side ACL enforcement (`pkg/filter`)**, stateful `fencepost-connector` (`gvisor/netstack`, Secret/PVC keys, single-owner `lb-edge` port routing, `/v1/relay/ws` authenticated fallback, optional `kind` UDP mapping), `fencepost lb list`, `fencepost strata use`, plug-and-play `strata up --vpn` (persistent out-of-band control URL), and static Web Console (`web/`, runtime `/config.json`, **Tenants & Endpoint Quotas** view). | User runs `strata up --vpn`, pastes the printed `fencepost join` command, and opens `guardian.strata.local`, `monofs.strata.local`, `doctor.strata.local`, `authentik.strata.local`, and dynamic `lb-edge` ports from Windows/Ubuntu/Fedora with **zero `/etc/hosts` edits, zero `kubectl port-forward`, and persistent control-plane access after join**. Two kind clusters peer via VPN names instead of NodePorts. |
+| **Phase 1: Core P2P Mesh MVP** | `fencepost-control` (`/.well-known/fencepost`, multi-tenant accounts + atomic `maxEndpoints` quota enforcement, Ed25519 `MachineKey` request signing, device auth + invites, Firestore store with materialized `snapshots/latest` + warm cache, conditional `ETag`/`304` netmap pulls, 120s presence heartbeat with embedded atomic-pop `pendingPunches`), `fencepostd` + `fencepost` CLI (`join <invite>`, first-run prompt `up`, `doctor`, `tenant`, `wireguard-go`, `MeshSock` on `100.120.0.0/13` / UDP `41820` + CGNAT uplink exclusion, LAN + UPnP/NAT-PMP + two-phase STUN/Disco hole punching, local cached netmap) on **Ubuntu, Fedora, and Windows**. | Windows, Ubuntu, and Fedora join via 1-paste `fencepost join <invite>` or `fencepost up`, coexist cleanly with other overlay networks, connect directly P2P over LAN (even offline within cache TTL), enforce tenant `maxEndpoints` atomically, and hole-punch via two-phase rendezvous with zero control-plane VPN payload traffic. |
+| **Phase 2: MeshDNS, Strata Gateway, SQLite, ACLs & Web Console** | Embedded `100.120.0.53` split-DNS (`systemd-resolved` + Windows NRPT + search suffix + `doctor` checks for `nsswitch`/DoH), **pure-Go `--store=sqlite` (`modernc.org/sqlite`) + `--auth-mode=invite|oidc`**, **baseline receiver-side ACL enforcement (`pkg/filter`)**, stateful `fencepost-connector` (`gvisor/netstack`, Secret/PVC keys, single-owner `lb-edge` port routing, `/v1/relay/ws` authenticated fallback, optional `kind` UDP mapping), `fencepost lb list`, `fencepost strata use`, plug-and-play `strata up --vpn` (persistent out-of-band control URL), and static Web Console (`web/`, runtime `/config.json`, **Tenants & Endpoint Quotas** view). | User runs `strata up --vpn`, pastes the printed `fencepost join` command, and opens `guardian.strata.local`, `monofs.strata.local`, `doctor.strata.local`, `authentik.strata.local`, and dynamic `lb-edge` ports from Windows/Ubuntu/Fedora with **zero `/etc/hosts` edits, zero `kubectl port-forward`, and persistent control-plane access after join**. Two kind clusters peer via VPN names instead of NodePorts. |
 | **Phase 3: Packaging, Hardening, PQ-PSK & MonoFS Mode** | Signed `.deb`/`.rpm`/`.msi` + APT/DNF/`winget`, Fedora SELinux `fencepost.te` (`var_lib`/`var_run`/`etc`) + dynamic `firewalld` port registration, multi-hop `--relay-peer` hardening, **ephemeral ML-KEM-768 PQ-PSK** 2-phase commit rotation, Cloudflare DNS-01 ACME HTTPS certs, `--store=monofs` CAS backend. | Fresh Ubuntu 24.04, Fedora 40 (SELinux enforcing + firewalld active), and Windows 11 install cleanly in < 1 minute; PQ-PSK rotates directly P2P without dropping TCP sessions. |
 | **Phase 4: Polish & Observability** | Optional per-user system tray helper (Windows tray helper consumes `fencepostd` named-pipe connection/security events, with Linux desktop equivalent optional; never required on headless/server installs), Doctor OTLP telemetry export (peer RTT, path type, tunnel health), optional Linux kernel WireGuard fast-path, exit nodes, key transparency log. | Full visibility of mesh health inside Strata's Doctor dashboard. |
-| **Phase 5: Mobile (Android)** | Android client using `VpnService` TUN file descriptor bridged via `gomobile` into the same pure-Go `wireguard-go`, `MagicSock`, and `MagicDNS` packages, with **1-tap `fencepost://` / QR code invite onboarding**. | Android device joins mesh in one scan/tap, resolves `*.strata.local` / `*.fp.internal`, and roams cleanly between Wi-Fi and cellular via P2P re-punch (or optional authenticated relay fallback). |
+| **Phase 5: Mobile (Android)** | Android client using `VpnService` TUN file descriptor bridged via `gomobile` into the same pure-Go `wireguard-go`, `MeshSock`, and `MeshDNS` packages, with **1-tap `fencepost://` / QR code invite onboarding**. | Android device joins mesh in one scan/tap, resolves `*.strata.local` / `*.fp.internal`, and roams cleanly between Wi-Fi and cellular via P2P re-punch (or optional authenticated relay fallback). |
 
 ### Testing & Verification Strategy
 
-- **Unit tests:** IPAM allocator concurrency, tenant `maxEndpoints` quota enforcement (concurrent race at `Y-1` cannot exceed `Y`, re-registration reuses slot without double-counting, lazy ephemeral expiry frees slots, graceful downgrade blocks new enrollments without disconnecting active peers, cross-tenant netmap isolation), STUN/UPnP/NAT-PMP parsing, Disco frame crypto/replay protection, ACL rule compiler and packet filter matching, MagicDNS split-query resolution, `HKDF-SHA3-256` PQ-PSK derivation.
+- **Unit tests:** IPAM allocator concurrency, tenant `maxEndpoints` quota enforcement (concurrent race at `Y-1` cannot exceed `Y`, re-registration reuses slot without double-counting, lazy ephemeral expiry frees slots, graceful downgrade blocks new enrollments without disconnecting active peers, cross-tenant netmap isolation), STUN/UPnP/NAT-PMP parsing, Disco frame crypto/replay protection, ACL rule compiler and packet filter matching, MeshDNS split-query resolution, `HKDF-SHA3-256` PQ-PSK derivation.
 - **In-memory simulated P2P network harness:** Spins up multiple `fencepostd` instances + stateless `fencepost-control` + synthetic STUN behind simulated LAN, easy-cone-NAT, UPnP-enabled-NAT, and hard-symmetric-NAT topologies to verify deterministic LAN preference, hole-punch success, **offline cached-netmap survival**, and **zero-cloud-data-plane** assertions in CI.
 - **Cross-OS E2E matrix:** Automated VM tests on Ubuntu 24.04 (`systemd-resolved`), Fedora 40 (**SELinux enforcing + `firewalld` active**), and Windows 11 (`wintun.dll` + NRPT create/restore verification).
 - **Strata integration test:** Runs `strata up --vpn` on a local `kind` cluster, joins a client node, asserts direct P2P HTTP/SSO reachability of `guardian.strata.local`, `monofs.strata.local`, `doctor.strata.local`, and `authentik.strata.local` without `/etc/hosts`, plus a two-cluster (`strata-dev` + `strata-region-b`) remote Guardian pusher smoke test over `*.strata.internal`.

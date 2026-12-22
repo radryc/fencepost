@@ -30,7 +30,19 @@ cd C:\path\to\fencepost
 .\fencepost-setup.exe
 ```
 
-Expected prompts/actions:
+Double-clicking `fencepost-setup.exe` (or running it with no arguments) opens
+the graphical installer. Paste the join link printed by `./bin/strata up --vpn`
+into the **Invite link** field (leave blank to keep an existing enrollment or
+join later), optionally toggle the tray indicator, and click **Install /
+Update**. The same window has an **Uninstall** button.
+
+The console installer remains available with `-cli`, `-yes`, `-invite`, etc.:
+
+```powershell
+.\fencepost-setup.exe -cli
+```
+
+Expected CLI prompts/actions:
 
 ```text
 Fencepost Windows setup
@@ -47,10 +59,11 @@ Paste your Fencepost/Strata invite link (leave blank to skip enrollment):
 Paste the join link printed by `./bin/strata up --vpn` (or leave blank and join later).
 
 Expected result:
-- Files installed in `C:\Program Files\Fencepost` (`fencepost.exe`, `fencepostd.exe`, `wintun.dll`, `fencepost-setup.exe`).
+- Files installed in `C:\Program Files\Fencepost` (`fencepost.exe`, `fencepostd.exe`, `fencepost-tray.exe`, `wintun.dll`, `fencepost-setup.exe`).
 - Machine `PATH` includes `C:\Program Files\Fencepost`.
 - Windows Firewall has an inbound UDP 41820 rule for Fencepost.
 - Service `FencepostService` is installed and running.
+- `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` has `FencepostTray` pointing to `C:\Program Files\Fencepost\fencepost-tray.exe`, and the taskbar notification-area indicator is running (unless `-no-tray` was passed).
 - If an invite was supplied, enrollment succeeds and `fencepost status` shows connected with an IPv4 address.
 
 ## 2. Verify service and CLI
@@ -60,6 +73,8 @@ Open a **new** PowerShell (so PATH is refreshed) and run:
 ```powershell
 Get-Service FencepostService
 sc.exe qc FencepostService
+Get-Process fencepost-tray
+Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name FencepostTray
 fencepost version
 fencepost status --json
 fencepost doctor
@@ -67,6 +82,7 @@ fencepost doctor
 
 Expected:
 - `FencepostService` is `Running` and `StartType` is `Automatic`.
+- `fencepost-tray` is running with a taskbar notification-area icon matching the connection state (green = connected, amber = disconnected/not enrolled, red = error, gray = offline) and a menu offering status, Connect/Disconnect, Sync Now, Copy VPN IP, and PowerShell status/doctor actions.
 - `fencepost status --json` shows `enrolled: true`, `connected: true`, a `100.120.x.y` IPv4, peers, and data-plane state.
 - `fencepost doctor` has no FAIL items (WARN about missing peers is fine on a one-node mesh).
 
@@ -113,6 +129,19 @@ fencepost status
 ```
 
 Expected: reconnects using the persisted identity/IP without consuming a new endpoint quota slot.
+
+## 5. Uninstall
+
+The installer registers Fencepost under **Settings > Apps > Installed apps** as well as the standard Windows uninstall registry key. Uninstall from the Windows UI, or run:
+
+```powershell
+& 'C:\Program Files\Fencepost\fencepost-setup.exe' -uninstall
+```
+
+Pass `-yes` for non-interactive removal and `-keep-state` to preserve
+`C:\ProgramData\Fencepost` (keys/enrollment). Uninstall stops the tray and
+service, removes the service, firewall rule, machine PATH entry, tray
+auto-start, Add/Remove Programs entry, and (unless `-keep-state`) state files.
 
 ## 5. Test re-running setup / repair
 

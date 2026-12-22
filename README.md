@@ -1,6 +1,6 @@
 # Fencepost
 
-**Plug-and-play, strictly P2P mesh VPN and MagicDNS for Strata and standalone Linux/Windows networks.**
+**Plug-and-play, strictly P2P mesh VPN and MeshDNS for Strata and standalone Linux/Windows networks.**
 
 [Design Document](docs/design.md) · [Cloud Setup Guide](docs/cloud-setup.md) · [Strata Platform](https://github.com/radryc/strata)
 
@@ -12,11 +12,11 @@ Fencepost removes Strata's manual networking setup — no `/etc/hosts`, no `kube
 ## Key Capabilities
 
 - **Plug-and-play UX** — Two-step onboarding: install once, then paste one invite (`fencepost join <invite-link>`) or run `fencepost up` (prompts once for your server domain via `/.well-known/fencepost` auto-discovery). Installers handle `systemd`, SELinux, `firewalld`, Wintun, Defender Firewall, and split-DNS automatically; `fencepost doctor` explains any issue in plain English.
-- **100% P2P data plane by default** — Embedded `wireguard-go` tunnel with `MagicSock` (`100.120.0.0/13`, UDP `41820`, Tailscale-safe): direct LAN UDP (works offline within cache TTL), automatic UPnP/NAT-PMP port mapping, and public-STUN + two-phase synchronized Disco UDP hole punching. Zero bytes of VPN data traverse `fencepost-control` or your GCP/Firebase project; optional authenticated relay fallback handles UDP-blocked networks.
+- **100% P2P data plane by default** — Embedded `wireguard-go` tunnel with `MeshSock` (`100.120.0.0/13`, UDP `41820`, collision-safe): direct LAN UDP (works offline within cache TTL), automatic UPnP/NAT-PMP port mapping, and public-STUN + two-phase synchronized Disco UDP hole punching. Zero bytes of VPN data traverse `fencepost-control` or your GCP/Firebase project; optional authenticated relay fallback handles UDP-blocked networks.
 - **Minimal, bring-your-own control plane** — No DNS domain, cloud project, or control URL is plumbed into the binaries. Run with a local in-cluster SQLite control plane (`strata up --vpn`, pure-Go `modernc.org/sqlite`), self-host (`--store=sqlite|monofs` + OIDC), or point at your own scale-to-zero cloud backend with materialized `ETag`/`304` netmap snapshots and no persistent streams.
 - **Multi-tenant accounts & endpoint quotas** — Isolated tenant accounts with operator-configured `maxEndpoints` caps enforced atomically on enrollment (re-registrations never double-count; expired ephemeral nodes auto-reclaim slots). Single-user / local setups use an automatic `default` tenant transparently.
 - **Cross-platform native clients** — Ubuntu (`.deb` + `systemd-resolved`), Fedora (`.rpm` + SELinux policy + dynamic `firewalld` port), and Windows (signed `.msi` / `winget` + bundled Wintun + NRPT split DNS). Android planned for Phase 5.
-- **MagicDNS & `lb-edge` support for Strata** — Built-in `100.120.0.53:53` split-DNS (coexists cleanly with Tailscale) resolves peer names (`<node>.fp.internal`), Strata UIs (`guardian.strata.local`, `monofs.strata.local`, `doctor.strata.local`, `authentik.strata.local`, and `*.strata.internal`), and automatically syncs allocated `lb-edge` ports through an unprivileged, stateful `gvisor/netstack` Kubernetes pod (`fencepost-connector`).
+- **MeshDNS & `lb-edge` support for Strata** — Built-in `100.120.0.53:53` split-DNS (coexists cleanly with other overlay networks) resolves peer names (`<node>.fp.internal`), Strata UIs (`guardian.strata.local`, `monofs.strata.local`, `doctor.strata.local`, `authentik.strata.local`, and `*.strata.internal`), and automatically syncs allocated `lb-edge` ports through an unprivileged, stateful `gvisor/netstack` Kubernetes pod (`fencepost-connector`).
 - **Strata-aligned security** — Control plane never sees WireGuard private keys or VPN packets; node requests use canonical Ed25519 `MachineKey` signatures; control HTTPS uses `tlsx` hybrid ML-KEM TLS 1.3 (`STRATA_TLS_PQC`, end-to-end on self-hosted non-proxied deployments), with ephemeral ML-KEM-768 WireGuard PSK rotation planned for Phase 3.
 
 ## Architecture Overview
@@ -87,7 +87,7 @@ strata up --vpn
 
 | Guide | What it covers |
 | --- | --- |
-| [docs/design.md](docs/design.md) | Plug-and-play UX principles, strict P2P WireGuard/MagicSock + UPnP/STUN hole punching, runtime-only BYO config, `lb-edge` dynamic port integration, PQC security, Windows/Ubuntu/Fedora packaging, API & store schema, roadmap (incl. Android Phase 5) |
+| [docs/design.md](docs/design.md) | Plug-and-play UX principles, strict P2P WireGuard/MeshSock + UPnP/STUN hole punching, runtime-only BYO config, `lb-edge` dynamic port integration, PQC security, Windows/Ubuntu/Fedora packaging, API & store schema, roadmap (incl. Android Phase 5) |
 | [docs/cloud-setup.md](docs/cloud-setup.md) | Optional BYO reference guide for deploying `fencepost-control` on your own Firebase/GCP project and your own DNS zone (e.g., Cloudflare) at scale-to-zero |
 
 ## Status
