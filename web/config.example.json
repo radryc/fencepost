@@ -1,0 +1,15 @@
+{
+  "apiUrl": "http://localhost:8080",
+  "authMode": "invite",
+  "firebase": {
+    "apiKey": "",
+    "authDomain": "",
+    "projectId": "",
+    "provider": "google"
+  },
+  "domain": "fp.internal",
+  "stunServers": [
+    "stun.cloudflare.com:3478",
+    "stun.l.google.com:19302"
+  ]
+}

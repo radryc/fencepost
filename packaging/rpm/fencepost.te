@@ -1,0 +1,41 @@
+# Fencepost SELinux policy module (baseline; tune/verify with audit2allow on target distro).
+policy_module(fencepost, 1.0)
+
+require {
+    type tun_tap_device_t;
+    type unreserved_port_t;
+    type var_lib_t;
+    type var_run_t;
+    type etc_t;
+    class tun_socket { create read write ioctl };
+    class udp_socket { create bind connect read write name_bind };
+    class tcp_socket { create bind connect read write listen name_bind };
+    class dir { add_name create read remove_name search write };
+    class file { create getattr open read rename unlink write };
+    class netlink_route_socket { bind create getattr nlmsg_read write };
+}
+
+type fencepost_t;
+type fencepost_exec_t;
+type fencepost_var_lib_t;
+type fencepost_var_run_t;
+type fencepost_etc_t;
+
+init_daemon_domain(fencepost_t, fencepost_exec_t)
+
+type_transition fencepost_t var_lib_t : dir fencepost_var_lib_t;
+type_transition fencepost_t var_run_t : dir fencepost_var_run_t;
+type_transition fencepost_t etc_t : file fencepost_etc_t;
+
+allow fencepost_t fencepost_var_lib_t : dir { add_name create read remove_name search write };
+allow fencepost_t fencepost_var_lib_t : file { create getattr open read rename unlink write };
+allow fencepost_t fencepost_var_run_t : dir { add_name create read remove_name search write };
+allow fencepost_t fencepost_var_run_t : file { create getattr open read rename unlink write };
+allow fencepost_t fencepost_etc_t : file { getattr open read };
+allow fencepost_t tun_tap_device_t:chr_file { read write ioctl open };
+allow fencepost_t self:tun_socket { create read write ioctl };
+allow fencepost_t self:udp_socket { create bind connect read write name_bind };
+allow fencepost_t self:tcp_socket { create bind connect read write listen name_bind };
+allow fencepost_t self:netlink_route_socket { bind create getattr nlmsg_read write };
+allow fencepost_t unreserved_port_t:udp_socket name_bind;
+allow fencepost_t unreserved_port_t:tcp_socket name_bind;

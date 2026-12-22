@@ -1,0 +1,31 @@
+{{- if eq .Values.state.persistence "secret" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "fencepost-connector.fullname" . }}
+  labels:
+    {{- include "fencepost-connector.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ .Values.state.secretName | quote }}]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "fencepost-connector.fullname" . }}
+  labels:
+    {{- include "fencepost-connector.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "fencepost-connector.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "fencepost-connector.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fencepost-connector.fullname" . }}
+  labels:
+    {{- include "fencepost-connector.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "fencepost-connector.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: disco-udp
+      port: {{ .Values.service.udpPort }}
+      targetPort: disco-udp
+      protocol: UDP
+      {{- if and .Values.service.nodePort (or (eq .Values.service.type "NodePort") (eq .Values.service.type "LoadBalancer")) }}
+      nodePort: {{ .Values.service.nodePort }}
+      {{- end }}
+    {{- if .Values.relay.enabled }}
+    - name: relay-tcp
+      port: {{ .Values.relay.servicePort }}
+      targetPort: relay
+      protocol: TCP
+    {{- end }}

@@ -1,0 +1,49 @@
+name: fencepost
+arch: amd64
+platform: linux
+version: 0.1.0
+section: net
+priority: optional
+maintainer: Fencepost Maintainers
+description: Fencepost peer-to-peer mesh VPN and MeshDNS client/control plane.
+license: Apache-2.0
+contents:
+  - src: ./bin/fencepost
+    dst: /usr/bin/fencepost
+    file_info:
+      mode: 0755
+  - src: ./bin/fencepostd
+    dst: /usr/sbin/fencepostd
+    file_info:
+      mode: 0755
+  - src: ./bin/fencepost-control
+    dst: /usr/bin/fencepost-control
+    file_info:
+      mode: 0755
+  - src: ./bin/fencepost-connector
+    dst: /usr/bin/fencepost-connector
+    file_info:
+      mode: 0755
+  - src: ./bin/fencepost-tray
+    dst: /usr/bin/fencepost-tray
+    file_info:
+      mode: 0755
+  - src: ./packaging/systemd/fencepostd.service
+    dst: /usr/lib/systemd/system/fencepostd.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/scripts/postinstall.sh
+    dst: /usr/share/fencepost/postinstall.sh
+    file_info:
+      mode: 0755
+  - src: ./packaging/scripts/preremove.sh
+    dst: /usr/share/fencepost/preremove.sh
+    file_info:
+      mode: 0755
+scripts:
+  postinstall: ./packaging/scripts/postinstall.sh
+  preremove: ./packaging/scripts/preremove.sh
+overrides:
+  deb:
+    depends:
+      - ca-certificates

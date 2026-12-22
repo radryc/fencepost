@@ -1,0 +1,128 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fencepost-connector.fullname" . }}
+  labels:
+    {{- include "fencepost-connector.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "fencepost-connector.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fencepost-connector.labels" . | nindent 8 }}
+      annotations:
+        checksum/values: {{ toJson .Values | sha256sum | quote }}
+    spec:
+      {{- if eq .Values.state.persistence "secret" }}
+      serviceAccountName: {{ include "fencepost-connector.fullname" . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: connector
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: disco-udp
+              containerPort: 41820
+              protocol: UDP
+            - name: health
+              containerPort: 41822
+              protocol: TCP
+            {{- if .Values.relay.enabled }}
+            - name: relay
+              containerPort: {{ .Values.relay.servicePort }}
+              protocol: TCP
+            {{- end }}
+          env:
+            - name: FENCEPOST_CONTROL_URL
+              value: {{ .Values.controlUrl | quote }}
+            - name: FENCEPOST_CLUSTER_NAME
+              value: {{ .Values.clusterName | quote }}
+            - name: FENCEPOST_AUTH_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.authKeySecret.name }}
+                  key: {{ .Values.authKeySecret.key }}
+            - name: FENCEPOST_DISCO_LISTEN
+              value: {{ .Values.discoListen | quote }}
+            - name: FENCEPOST_LB_ACCOUNT
+              value: {{ .Values.lbEdge.account | quote }}
+            {{- if .Values.lbEdge.tokenSecret }}
+            - name: FENCEPOST_LB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.lbEdge.tokenSecret }}
+                  key: {{ .Values.lbEdge.tokenKey }}
+            {{- end }}
+          args:
+            - --state-dir=/var/lib/fencepost
+            - --hostname={{ .Values.hostname }}
+            - --advertise-endpoints={{ .Values.advertiseEndpoints }}
+            - --lb-registry={{ if .Values.lbEdge.enabled }}{{ .Values.lbEdge.registryHttpUrl }}{{ else }}off{{ end }}
+            - --lb-dial={{ .Values.lbEdge.dialTarget }}
+            - --lb-poll-interval={{ .Values.lbEdge.pollInterval }}
+            - --ingress={{ .Values.ingressHost }}
+            - --health-listen={{ .Values.health.listen }}
+            - --relay-listen={{ if .Values.relay.enabled }}{{ .Values.relay.listen }}{{ else }}off{{ end }}
+            {{- if eq .Values.state.persistence "secret" }}
+            - --state-secret={{ .Values.state.secretName }}
+            - --state-secret-key={{ .Values.state.secretKey }}
+            {{- end }}
+            {{- range .Values.staticForwards }}
+            - --static-forward={{ . }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.health.livenessPath }}
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.health.readinessPath }}
+              port: health
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/fencepost
+      volumes:
+        - name: state
+          {{- if eq .Values.state.persistence "pvc" }}
+          persistentVolumeClaim:
+            claimName: {{ include "fencepost-connector.fullname" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

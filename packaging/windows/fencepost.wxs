@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- WiX Toolset v4 template. Replace build placeholders in CI packaging. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Fencepost" Manufacturer="Fencepost" Version="0.1.0" UpgradeCode="00000000-0000-0000-0000-000000000000">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Fencepost is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Feature Id="Main" Title="Fencepost" Level="1">
+      <ComponentGroupRef Id="Binaries" />
+      <ComponentGroupRef Id="Service" />
+    </Feature>
+    <ComponentGroup Id="Binaries" Directory="ProgramFiles64Folder">
+      <Component Id="DaemonExe" Guid="*">
+        <File Source="bin/fencepostd.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="CliExe" Guid="*">
+        <File Source="bin/fencepost.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="TrayExe" Guid="*">
+        <File Id="TrayExeFile" Source="bin/fencepost-tray.exe" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run"
+          Name="FencepostTray" Type="string" Value="&quot;[#TrayExeFile]&quot;" />
+      </Component>
+      <Component Id="WintunDll" Guid="*">
+        <File Source="packaging/windows/wintun.dll" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+    <ComponentGroup Id="Service" Directory="ProgramFiles64Folder">
+      <Component Id="ServiceInstall" Guid="*">
+        <ServiceInstall Name="FencepostService" DisplayName="Fencepost" Start="auto" Type="ownProcess"
+          Description="Fencepost mesh VPN background service" ErrorControl="normal" Account="LocalSystem" />
+        <ServiceControl Id="ServiceControl" Name="FencepostService" Start="install" Stop="uninstall" Wait="yes" />
+      </Component>
+    </ComponentGroup>
+  </Package>
+</Wix>
