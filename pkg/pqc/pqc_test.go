@@ -242,3 +242,74 @@ func TestPQCResponderReencapsulatesOnNewEncapsulationKey(t *testing.T) {
 		t.Fatalf("did not converge: a=%d b=%d match=%v", a.ActiveEpoch(), b.ActiveEpoch(), a.ActivePSK() == b.ActivePSK())
 	}
 }
+
+func TestPQCStaleProposeAfterCommitReplaysAck(t *testing.T) {
+	keyA, keyB := testKeys()
+	var zero [32]byte
+	a, _ := NewSession(keyA, keyB, zero, 0)
+	b, _ := NewSession(keyB, keyA, zero, 0)
+
+	propose, err := a.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, err := b.Handle(*propose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := a.Handle(*ack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Handle(*commit); err != nil {
+		t.Fatal(err)
+	}
+
+	// A delayed duplicate of the already-committed proposal must replay the
+	// original ACK, not reset the responder to epoch 0.
+	dupAck, err := b.Handle(*propose)
+	if err != nil {
+		t.Fatalf("duplicate propose after commit: %v", err)
+	}
+	if dupAck == nil || !bytes.Equal(dupAck.Ciphertext, ack.Ciphertext) {
+		t.Fatal("duplicate propose did not replay the original ACK")
+	}
+	dupCommit, err := a.Handle(*dupAck)
+	if err != nil {
+		t.Fatalf("initiator duplicate ack: %v", err)
+	}
+	if dupCommit == nil || !bytes.Equal(dupCommit.Confirmation, commit.Confirmation) {
+		t.Fatal("initiator did not retransmit the committed confirmation")
+	}
+	if _, err := b.Handle(*dupCommit); err != nil {
+		t.Fatalf("duplicate commit: %v", err)
+	}
+	if a.ActiveEpoch() != 1 || b.ActiveEpoch() != 1 || a.ActivePSK() != b.ActivePSK() {
+		t.Fatalf("convergence broke after duplicate propose: a=%d b=%d", a.ActiveEpoch(), b.ActiveEpoch())
+	}
+
+	// A genuinely restarted initiator produces a fresh epoch-1 EncapsulationKey
+	// and must still reset the responder even though epoch 1 was committed.
+	restarted, _ := NewSession(keyA, keyB, zero, 0)
+	fresh, err := restarted.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(fresh.EncapsulationKey, propose.EncapsulationKey) {
+		t.Fatal("expected a fresh encapsulation key after restart")
+	}
+	freshAck, err := b.Handle(*fresh)
+	if err != nil {
+		t.Fatalf("fresh epoch-1 propose after commit: %v", err)
+	}
+	freshCommit, err := restarted.Handle(*freshAck)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Handle(*freshCommit); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.ActiveEpoch() != 1 || b.ActiveEpoch() != 1 || restarted.ActivePSK() != b.ActivePSK() {
+		t.Fatalf("did not converge after initiator restart: a=%d b=%d", restarted.ActiveEpoch(), b.ActiveEpoch())
+	}
+}
