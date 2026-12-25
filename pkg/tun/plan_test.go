@@ -58,7 +58,7 @@ func TestPlanNetworkCGNATOverlapUsesPerPeerRoutes(t *testing.T) {
 		InterfaceName: "fp0",
 		IPv4:          mustAddr(t, "100.120.0.5"),
 		IPv6:          mustAddr(t, "fd46:706f:7374::5"),
-		MeshDNSIP:    mustAddr(t, "100.120.0.53"),
+		MeshDNSIP:     mustAddr(t, "100.120.0.53"),
 		MeshCIDR:      mustPrefix(t, "100.120.0.0/13"),
 		PeerIPs: []netip.Addr{
 			mustAddr(t, "100.120.0.7"),
@@ -91,7 +91,7 @@ func TestPlanNetworkCGNATOverlapUsesPerPeerRoutes(t *testing.T) {
 	if _, err := PlanNetwork(NetworkConfig{
 		InterfaceName: "fp0",
 		IPv4:          mustAddr(t, "100.120.0.5"),
-		MeshDNSIP:    mustAddr(t, "10.0.0.53"),
+		MeshDNSIP:     mustAddr(t, "10.0.0.53"),
 		MeshCIDR:      mustPrefix(t, "100.120.0.0/13"),
 	}); err == nil {
 		t.Fatal("expected MeshDNS IP outside mesh CIDR to fail plan")
@@ -119,7 +119,7 @@ func TestPlanNetworkValidationAndPlanKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p1.MTU != 1280 {
+	if p1.MTU != 1200 {
 		t.Fatalf("default MTU = %d", p1.MTU)
 	}
 	base.MTU = 1400

@@ -32,8 +32,13 @@ type windowsService struct {
 	d      *daemon.Daemon
 }
 
+const (
+	pbtAPMResumeSuspend   = 7
+	pbtAPMResumeAutomatic = 18
+)
+
 func (s *windowsService) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	const accepts = svc.AcceptStop | svc.AcceptShutdown
+	const accepts = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent
 	changes <- svc.Status{State: svc.StartPending}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -54,6 +59,11 @@ func (s *windowsService) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 			switch req.Cmd {
 			case svc.Interrogate:
 				changes <- req.CurrentStatus
+			case svc.PowerEvent:
+				if req.EventType == pbtAPMResumeAutomatic || req.EventType == pbtAPMResumeSuspend {
+					s.logger.Info("system resumed from suspend; refreshing mesh endpoints", "eventType", req.EventType)
+					s.d.NotifyNetworkChange()
+				}
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
 				cancel()

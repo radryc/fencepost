@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+
+	"github.com/radryc/fencepost/pkg/api"
 )
 
 // NetworkConfig describes the desired OS interface/route state for a mesh
@@ -92,7 +94,7 @@ func PlanNetwork(cfg NetworkConfig) (RoutePlan, error) {
 	}
 	mtu := cfg.MTU
 	if mtu <= 0 {
-		mtu = 1280
+		mtu = api.DefaultMTU
 	}
 	plan := RoutePlan{
 		InterfaceName: cfg.InterfaceName,

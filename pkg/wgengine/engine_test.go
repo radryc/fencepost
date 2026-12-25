@@ -439,3 +439,109 @@ func TestEngineRequiresStartedMeshSock(t *testing.T) {
 		t.Fatal("expected Start to fail before MeshSock is started")
 	}
 }
+
+func TestEngineIncrementalUpdateNetmapPreservesPeers(t *testing.T) {
+	idA := newKeyIdentity(t)
+	idB := newKeyIdentity(t)
+	sockA := startSock(t, "node-a", idA)
+	sockB := startSock(t, "node-b", idB)
+	tunA := newFakeTUN("fp0", 1200)
+	tunB := newFakeTUN("fp0", 1200)
+
+	engA, err := NewEngine(EngineConfig{
+		NodeID: "node-a", NodeKey: idA.NodeKey(), MeshSock: sockA, Tun: tunA,
+		InterfaceName: "fp0", MTU: 1200, Logger: quietLog(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engB, err := NewEngine(EngineConfig{
+		NodeID: "node-b", NodeKey: idB.NodeKey(), MeshSock: sockB, Tun: tunB,
+		InterfaceName: "fp0", MTU: 1200, Logger: quietLog(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = engB.Close()
+		_ = engA.Close()
+	})
+	if err := engA.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := engB.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	nmA := &api.Netmap{Peers: []api.NodeView{{
+		ID: "node-b", Hostname: "beta", IPv4: "100.120.0.2",
+		NodeKey: idB.NodePublic, DiscoKey: idB.DiscoPublic, Endpoints: sockB.Endpoints(),
+	}}}
+	nmB := &api.Netmap{Peers: []api.NodeView{{
+		ID: "node-a", Hostname: "alpha", IPv4: "100.120.0.1",
+		NodeKey: idA.NodePublic, DiscoKey: idA.DiscoPublic, Endpoints: sockA.Endpoints(),
+	}}}
+	sockA.UpdateNetmap(nmA)
+	sockB.UpdateNetmap(nmB)
+	if err := engB.UpdateNetmap(nmB); err != nil {
+		t.Fatal(err)
+	}
+	if err := engA.UpdateNetmap(nmA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Establish handshake and verify traffic flows.
+	pkt1 := testIPv4Packet(t, "100.120.0.1", "100.120.0.2", "before-refresh")
+	if err := tunA.inject(pkt1); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := tunB.nextPacket(8 * time.Second); err != nil || !bytes.Equal(got, pkt1) {
+		t.Fatalf("before refresh: got=%x err=%v", got, err)
+	}
+
+	// Capture WireGuard peer handshake timestamp; incremental refreshes must
+	// not tear down the peer or clear its session.
+	ipcBefore, err := engA.dev.IpcGet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains([]byte(ipcBefore), []byte("public_key=")) {
+		t.Fatalf("expected peer in IpcGet before refresh, got: %s", ipcBefore)
+	}
+
+	for i := 0; i < 3; i++ {
+		if err := engA.UpdateNetmap(nmA); err != nil {
+			t.Fatalf("repeat UpdateNetmap %d: %v", i, err)
+		}
+	}
+	ipcAfter, err := engA.dev.IpcGet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains([]byte(ipcAfter), []byte("last_handshake_time_sec=0\nlast_handshake_time_nsec=0")) {
+		t.Fatalf("UpdateNetmap cleared active WireGuard peer handshake:\n%s", ipcAfter)
+	}
+
+	pkt2 := testIPv4Packet(t, "100.120.0.1", "100.120.0.2", "after-refresh")
+	if err := tunA.inject(pkt2); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := tunB.nextPacket(5 * time.Second); err != nil || !bytes.Equal(got, pkt2) {
+		t.Fatalf("after refresh: got=%x err=%v", got, err)
+	}
+
+	// Removing the peer removes it cleanly from both engine state and wireguard-go.
+	if err := engA.UpdateNetmap(&api.Netmap{}); err != nil {
+		t.Fatal(err)
+	}
+	if engA.PeerCount() != 0 {
+		t.Fatalf("PeerCount after removal = %d, want 0", engA.PeerCount())
+	}
+	ipcRemoved, err := engA.dev.IpcGet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains([]byte(ipcRemoved), []byte("public_key=")) {
+		t.Fatalf("expected no peers after removal, got:\n%s", ipcRemoved)
+	}
+}

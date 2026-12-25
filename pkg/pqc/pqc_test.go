@@ -199,3 +199,46 @@ func TestPQCCommitterRoleErrors(t *testing.T) {
 		t.Fatal("initiator should reject commit")
 	}
 }
+
+func TestPQCResponderReencapsulatesOnNewEncapsulationKey(t *testing.T) {
+	keyA, keyB := testKeys()
+	var zero [32]byte
+	a, _ := NewSession(keyA, keyB, zero, 0)
+	b, _ := NewSession(keyB, keyA, zero, 0)
+
+	propose1, err := a.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack1, err := b.Handle(*propose1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Initiator resets and creates a second epoch-1 proposal with a new EK.
+	a.Reset()
+	propose2, err := a.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if propose2.Epoch != 1 || bytes.Equal(propose1.EncapsulationKey, propose2.EncapsulationKey) {
+		t.Fatalf("expected fresh epoch-1 proposal with different EK")
+	}
+	ack2, err := b.Handle(*propose2)
+	if err != nil {
+		t.Fatalf("responder Handle second propose: %v", err)
+	}
+	if bytes.Equal(ack1.Ciphertext, ack2.Ciphertext) {
+		t.Fatal("responder returned stale ACK ciphertext for a different EncapsulationKey")
+	}
+	commit2, err := a.Handle(*ack2)
+	if err != nil {
+		t.Fatalf("initiator Handle ack2: %v", err)
+	}
+	if _, err := b.Handle(*commit2); err != nil {
+		t.Fatalf("responder Handle commit2: %v", err)
+	}
+	if a.ActiveEpoch() != 1 || b.ActiveEpoch() != 1 || a.ActivePSK() != b.ActivePSK() {
+		t.Fatalf("did not converge: a=%d b=%d match=%v", a.ActiveEpoch(), b.ActiveEpoch(), a.ActivePSK() == b.ActivePSK())
+	}
+}

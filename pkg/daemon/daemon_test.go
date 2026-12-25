@@ -837,3 +837,50 @@ func TestWaitIntervalFastSelfHealWhenDNSNotRunning(t *testing.T) {
 		t.Fatalf("waitInterval with DNS running = %v, want 120s", got)
 	}
 }
+
+func TestDaemonHeartbeatVersionBumpTriggersImmediateMapSync(t *testing.T) {
+	ctx := context.Background()
+	controlURL, _, token := startControl(t, 5)
+	stateDir := t.TempDir()
+	enrollNode(t, controlURL, token, stateDir, "alpha")
+
+	d, err := New(Options{
+		StateDir:           stateDir,
+		DNSListen:          "off",
+		TUNName:            "off",
+		HeartbeatInterval:  2 * time.Minute,
+		MapRefreshInterval: 5 * time.Minute,
+		Logger:             quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if err := d.refresh(ctx, true); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	initial := d.Status()
+	if initial.Peers != 0 || initial.NetmapVersion == 0 {
+		t.Fatalf("initial status unexpected: peers=%d version=%d etag=%s", initial.Peers, initial.NetmapVersion, initial.ETag)
+	}
+
+	// Register a second node on the control plane to bump NetmapVersion while
+	// MapRefreshInterval (5m) has barely elapsed.
+	registerExtraNode(t, controlURL, token, "beta")
+
+	// With forceMap=false, refresh MUST detect NetmapVersion change before
+	// markHeartbeatSuccess overwrites it and immediately pull the new netmap.
+	if err := d.refresh(ctx, false); err != nil {
+		t.Fatalf("second refresh: %v", err)
+	}
+	after := d.Status()
+	if after.Peers != 1 {
+		t.Fatalf("after version bump: peers=%d (etag=%s, ver=%d->%d), want 1",
+			after.Peers, after.ETag, initial.NetmapVersion, after.NetmapVersion)
+	}
+	if after.NetmapVersion <= initial.NetmapVersion {
+		t.Fatalf("NetmapVersion did not advance: %d -> %d", initial.NetmapVersion, after.NetmapVersion)
+	}
+	if after.ETag == initial.ETag {
+		t.Fatalf("ETag remained stale at %s after version bump", after.ETag)
+	}
+}

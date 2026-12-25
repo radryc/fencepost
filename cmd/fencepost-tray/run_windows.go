@@ -11,9 +11,6 @@ import (
 	"image"
 	"image/png"
 	"math"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -73,13 +70,16 @@ const (
 	tpmNonotify    = 0x0080
 
 	// Menu command IDs.
-	cmdConnect    = 101
-	cmdDisconnect = 102
-	cmdSync       = 103
-	cmdCopyIP     = 104
-	cmdStatusPS   = 105
-	cmdDoctorPS   = 106
-	cmdQuit       = 107
+	cmdConnect        = 101
+	cmdDisconnect     = 102
+	cmdSync           = 103
+	cmdCopyIP         = 104
+	cmdOpenStatus     = 105
+	cmdOpenDoctor     = 106
+	cmdQuit           = 107
+	cmdStartService   = 108
+	cmdStopService    = 109
+	cmdRestartService = 110
 
 	// GDI / Clipboard constants.
 	dibRGBColors  = 0
@@ -214,14 +214,17 @@ type winTray struct {
 	refreshCh chan struct{}
 	ctx       context.Context
 
-	hwnd             windows.Handle
+	hwnd              windows.Handle
 	taskbarCreatedMsg uint32
-	icons            map[tray.IndicatorState]windows.Handle
+	icons             map[tray.IndicatorState]windows.Handle
+	app               *trayAppWindow
 
 	mu            sync.Mutex
 	snapshot      tray.Snapshot
 	pendingNotice []balloonNotice
 	iconAdded     bool
+	serviceBusy   bool
+	serviceAction string
 }
 
 var (
@@ -291,6 +294,7 @@ func runTray(ctx context.Context, sock string, interval time.Duration) error {
 }
 
 func (t *winTray) runMessageLoop(ready chan<- error) error {
+	enableDPIAwareness()
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className, err := windows.UTF16PtrFromString(trayWindowClass)
 	if err != nil {
@@ -406,9 +410,11 @@ func trayWndProc(hwnd windows.Handle, uMsg uint32, wParam, lParam uintptr) uintp
 			_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 			return 0
 		case wmEndSession:
+			t.destroyAppWindow()
 			t.deleteIcon()
 			return 0
 		case wmDestroy:
+			t.destroyAppWindow()
 			t.deleteIcon()
 			_, _, _ = procPostQuitMessage.Call(0)
 			return 0
@@ -440,9 +446,13 @@ func (t *winTray) pollLoop(ctx context.Context, interval time.Duration) {
 			t.snapshot.Summary != snap.Summary ||
 			t.snapshot.Detail != snap.Detail
 		t.snapshot = snap
+		app := t.app
 		t.mu.Unlock()
 		if changed && t.hwnd != 0 {
 			_, _, _ = procPostMessageW.Call(uintptr(t.hwnd), wmAppRefresh, 0, 0)
+		}
+		if app != nil {
+			app.onStatusSnapshot(snap)
 		}
 
 		if err != nil {
@@ -576,6 +586,7 @@ func (t *winTray) destroyIcons() {
 func (t *winTray) showContextMenu() {
 	t.mu.Lock()
 	snap := t.snapshot
+	svcBusy := t.serviceBusy
 	t.mu.Unlock()
 
 	hMenu, _, _ := procCreatePopupMenu.Call()
@@ -608,6 +619,24 @@ func (t *winTray) showContextMenu() {
 	appendMenuText(hMenu, connectFlags, cmdConnect, "Connect")
 	appendMenuText(hMenu, disconnectFlags, cmdDisconnect, "Disconnect")
 	appendMenuText(hMenu, syncFlags, cmdSync, "Sync Now")
+	if svcState := queryWindowsServiceState(windowsServiceName); svcState != serviceNotInstalled {
+		appendMenuSep(hMenu)
+		startFlags := uint32(mfString)
+		if svcBusy || svcState != serviceStopped {
+			startFlags |= mfDisabled | mfGrayed
+		}
+		stopFlags := uint32(mfString)
+		if svcBusy || svcState != serviceRunning {
+			stopFlags |= mfDisabled | mfGrayed
+		}
+		restartFlags := uint32(mfString)
+		if svcBusy || (svcState != serviceRunning && svcState != serviceStopped) {
+			restartFlags |= mfDisabled | mfGrayed
+		}
+		appendMenuText(hMenu, startFlags, cmdStartService, "Start Service")
+		appendMenuText(hMenu, stopFlags, cmdStopService, "Stop Service")
+		appendMenuText(hMenu, restartFlags, cmdRestartService, "Restart Service")
+	}
 	appendMenuSep(hMenu)
 
 	ipv4 := ""
@@ -622,8 +651,8 @@ func (t *winTray) showContextMenu() {
 		copyFlags |= mfDisabled | mfGrayed
 	}
 	appendMenuText(hMenu, copyFlags, cmdCopyIP, copyLabel)
-	appendMenuText(hMenu, mfString, cmdStatusPS, "Open Status in PowerShell")
-	appendMenuText(hMenu, mfString, cmdDoctorPS, "Run Doctor in PowerShell")
+	appendMenuText(hMenu, mfString, cmdOpenStatus, "Open Status")
+	appendMenuText(hMenu, mfString, cmdOpenDoctor, "Run Doctor")
 	appendMenuSep(hMenu)
 	appendMenuText(hMenu, mfString, cmdQuit, "Quit Tray Indicator")
 
@@ -661,12 +690,87 @@ func (t *winTray) handleMenuCommand(cmdID uint32, ipv4 string) {
 				t.enqueueNotice("Fencepost", "Copied VPN IP: "+ipv4, niifInfo)
 			}
 		}
-	case cmdStatusPS:
-		openFencepostInPowerShell("status")
-	case cmdDoctorPS:
-		openFencepostInPowerShell("doctor")
+	case cmdOpenStatus:
+		t.openApp(tabStatus, false)
+	case cmdOpenDoctor:
+		t.openApp(tabDoctor, true)
+	case cmdStartService:
+		t.runServiceControlAsync("start")
+	case cmdStopService:
+		t.runServiceControlAsync("stop")
+	case cmdRestartService:
+		t.runServiceControlAsync("restart")
 	case cmdQuit:
 		_, _, _ = procDestroyWindow.Call(uintptr(t.hwnd))
+	}
+}
+
+func (t *winTray) serviceStatus() (busy bool, action string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.serviceBusy, t.serviceAction
+}
+
+func (t *winTray) runServiceControlAsync(action string) {
+	act, err := validateServiceAction(action)
+	if err != nil {
+		return
+	}
+	t.mu.Lock()
+	if t.serviceBusy {
+		t.mu.Unlock()
+		return
+	}
+	t.serviceBusy = true
+	t.serviceAction = act
+	app := t.app
+	owner := t.hwnd
+	if app != nil && app.hwnd != 0 {
+		owner = app.hwnd
+	}
+	t.mu.Unlock()
+	if app != nil {
+		app.notifyServiceStateChanged()
+	}
+
+	go func() {
+		ctrlErr := controlWindowsService(owner, act)
+		t.mu.Lock()
+		t.serviceBusy = false
+		t.serviceAction = ""
+		app := t.app
+		t.mu.Unlock()
+
+		if ctrlErr != nil && !errors.Is(ctrlErr, errServiceActionCancelled) {
+			t.enqueueNotice("Fencepost service "+act+" failed", ctrlErr.Error(), niifError)
+		}
+		select {
+		case t.refreshCh <- struct{}{}:
+		default:
+		}
+		if app != nil {
+			app.notifyServiceStateChanged()
+		}
+	}()
+}
+
+func (t *winTray) openApp(tab appTab, runDoctor bool) {
+	t.mu.Lock()
+	if t.app == nil {
+		t.app = newTrayAppWindow(t)
+	}
+	app := t.app
+	t.mu.Unlock()
+	app.show(tab, runDoctor)
+}
+
+func (t *winTray) destroyAppWindow() {
+	t.mu.Lock()
+	app := t.app
+	t.app = nil
+	t.mu.Unlock()
+	if app != nil {
+		app.destroyForExit()
 	}
 }
 
@@ -701,19 +805,6 @@ func appendMenuText(hMenu uintptr, flags uint32, id uint32, text string) {
 
 func appendMenuSep(hMenu uintptr) {
 	_, _, _ = procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
-}
-
-func openFencepostInPowerShell(subcmd string) {
-	cli := "fencepost.exe"
-	if self, err := os.Executable(); err == nil {
-		candidate := filepath.Join(filepath.Dir(self), "fencepost.exe")
-		if _, statErr := os.Stat(candidate); statErr == nil {
-			cli = candidate
-		}
-	}
-	escaped := strings.ReplaceAll(cli, "'", "''")
-	script := fmt.Sprintf("& '%s' %s", escaped, subcmd)
-	_ = exec.Command("powershell.exe", "-NoLogo", "-NoExit", "-Command", script).Start()
 }
 
 func setClipboardText(hwnd windows.Handle, text string) error {

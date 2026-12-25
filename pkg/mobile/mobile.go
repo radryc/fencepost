@@ -125,11 +125,11 @@ func (c *Controller) enroll(req api.IPCRequest) (string, error) {
 		return raw, nil
 	}
 	d, err := daemon.New(daemon.Options{
-		StateDir:   c.stateDir,
-		SocketPath: "",
-		DNSListen:  "",
+		StateDir:    c.stateDir,
+		SocketPath:  "",
+		DNSListen:   "",
 		DiscoListen: "",
-		TUNName:    "",
+		TUNName:     "",
 	})
 	if err != nil {
 		return "", err
@@ -236,7 +236,7 @@ func buildTunnelConfig(cfg *client.Config, nm *api.Netmap) TunnelConfig {
 	return TunnelConfig{
 		IPv4:           strings.TrimSpace(cfg.IPv4),
 		PrefixLength:   32,
-		MTU:            1280,
+		MTU:            api.DefaultMTU,
 		DNSServer:      dnsIP,
 		SearchDomains:  dedupDomains,
 		Routes:         routes,
@@ -279,7 +279,7 @@ func (c *Controller) Start(tunFd int, dnsUpstreamsCSV string) error {
 		DiscoListen: ":0",
 		PortMapping: false,
 		TUNName:     "tun0",
-		TUNMTU:      1280,
+		TUNMTU:      api.DefaultMTU,
 		NewEngine: func(ec wgengine.EngineConfig) (*wgengine.Engine, error) {
 			if wrappedTun == nil {
 				wrappedTun = NewDNSInterceptDevice(baseTun, created.Resolver(), dnsAddr)

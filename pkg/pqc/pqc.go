@@ -187,6 +187,9 @@ func (s *Session) Handle(msg Message) (*Message, error) {
 		if !s.initiator {
 			return nil, nil
 		}
+		if s.activeEpoch == 0 && s.pending != nil && s.pending.epoch == 1 && s.pending.propose != nil && s.pending.commit == nil {
+			return cloneMessage(s.pending.propose), nil
+		}
 		s.resetLocked()
 		return s.beginLocked()
 	default:
@@ -201,7 +204,8 @@ func (s *Session) handlePropose(msg Message) (*Message, error) {
 	if len(msg.EncapsulationKey) != mlkem.EncapsulationKeySize768 {
 		return nil, fmt.Errorf("pqc: invalid ML-KEM-768 encapsulation key length %d", len(msg.EncapsulationKey))
 	}
-	if s.pending != nil && msg.Epoch == s.pending.epoch && s.pending.ack != nil {
+	if s.pending != nil && msg.Epoch == s.pending.epoch && s.pending.ack != nil &&
+		s.pending.propose != nil && bytes.Equal(s.pending.propose.EncapsulationKey, msg.EncapsulationKey) {
 		return cloneMessage(s.pending.ack), nil // retransmission
 	}
 	if msg.Epoch != s.activeEpoch+1 {

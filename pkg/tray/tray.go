@@ -76,6 +76,25 @@ func (c IPCClient) Command(ctx context.Context, command string) (*api.IPCRespons
 	return resp, nil
 }
 
+// Ping sends a Disco ping / reachability probe for target via fencepostd IPC.
+func (c IPCClient) Ping(ctx context.Context, target string) (*api.IPCResponse, error) {
+	resp, err := ipc.Call(ctx, "unix", c.Socket, api.IPCRequest{Command: api.IPCCommandPing, Target: target})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, fmt.Errorf("daemon ping call returned empty response")
+	}
+	if !resp.OK {
+		msg := "daemon ping failed"
+		if resp.Error != "" {
+			msg = resp.Error
+		}
+		return resp, fmt.Errorf("%s", msg)
+	}
+	return resp, nil
+}
+
 // IndicatorState categorizes the daemon state for taskbar/tray icons.
 type IndicatorState int
 

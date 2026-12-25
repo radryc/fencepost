@@ -417,3 +417,150 @@ func TestEndpointPriorityWithLocal(t *testing.T) {
 		}
 	}
 }
+
+func TestMeshSockLearnsDirectPathFromAuthenticatedPayload(t *testing.T) {
+	idA := newKeyIdentity(t)
+	idB := newKeyIdentity(t)
+	gotA := make(chan disco.Message, 1)
+	gotB := make(chan disco.Message, 1)
+	sockA := startSock(t, "node-a", idA, func(cfg *Config) {
+		cfg.OnPeerMessage = func(_ string, msg disco.Message) {
+			select {
+			case gotA <- msg:
+			default:
+			}
+		}
+	})
+	sockB := startSock(t, "node-b", idB, func(cfg *Config) {
+		cfg.OnPeerMessage = func(_ string, msg disco.Message) {
+			select {
+			case gotB <- msg:
+			default:
+			}
+		}
+	})
+	// B advertises only an unreachable endpoint. A still reaches B when B
+	// initiates, and must learn B's observed UDP source for replies.
+	sockA.UpdateNetmap(&api.Netmap{Peers: []api.NodeView{{
+		ID: "node-b", Hostname: "beta", IPv4: "100.120.0.2",
+		DiscoKey: idB.DiscoPublic, Endpoints: []string{"192.0.2.10:41820"},
+	}}})
+	sockB.UpdateNetmap(&api.Netmap{Peers: []api.NodeView{{
+		ID: "node-a", Hostname: "alpha", IPv4: "100.120.0.1",
+		DiscoKey: idA.DiscoPublic, Endpoints: sockA.Endpoints(),
+	}}})
+	// Seed A with a stale non-empty path endpoint: authenticated payloads must
+	// overwrite it with the source address they actually arrived from.
+	sockA.mu.Lock()
+	sockA.paths["node-b"] = PathState{Type: PathWan, Endpoint: "192.0.2.10:41820"}
+	sockA.mu.Unlock()
+
+	if err := sockB.SendPeerMessage("node-a", disco.Message{
+		Type: disco.TypePayload, PayloadKind: "test", PayloadTotal: 1, PayloadData: []byte("ping"),
+	}); err != nil {
+		t.Fatalf("SendPeerMessage B->A: %v", err)
+	}
+	select {
+	case <-gotA:
+	case <-time.After(3 * time.Second):
+		t.Fatal("A did not receive payload from B")
+	}
+	want := sockB.LocalAddr().String()
+	waitFor(t, "A path endpoint updated to observed source", func() bool {
+		return sockA.Paths()["node-b"].Endpoint == want
+	})
+	// Reply must now follow the learned source even though A's netmap has no
+	// usable endpoint for B.
+	if err := sockA.SendPeerMessage("node-b", disco.Message{
+		Type: disco.TypePayload, PayloadKind: "reply", PayloadTotal: 1, PayloadData: []byte("pong"),
+	}); err != nil {
+		t.Fatalf("SendPeerMessage A->B: %v", err)
+	}
+	select {
+	case <-gotB:
+	case <-time.After(3 * time.Second):
+		t.Fatal("B did not receive reply from A via learned source endpoint")
+	}
+}
+
+func TestSkipInterfaceAllowsWindowsVEthernet(t *testing.T) {
+	allowed := []string{
+		"vEthernet (WSL (Hyper-V firewall))",
+		"vEthernet (Default Switch)",
+		"WiFi",
+		"Ethernet 2",
+	}
+	for _, name := range allowed {
+		if skipInterface(name) {
+			t.Errorf("skipInterface(%q) = true, want false", name)
+		}
+	}
+	skipped := []string{
+		"veth0",
+		"veth123abc",
+		"fp0",
+		"fencepost0",
+		"docker0",
+		"wg0",
+		"tun0",
+		"br-12345",
+		"lo",
+	}
+	for _, name := range skipped {
+		if !skipInterface(name) {
+			t.Errorf("skipInterface(%q) = false, want true", name)
+		}
+	}
+}
+
+func TestMeshSockOnPeerPathFiresOnSourceChange(t *testing.T) {
+	idA := newKeyIdentity(t)
+	idB := newKeyIdentity(t)
+	pathCh := make(chan string, 4)
+	sockA := startSock(t, "node-a", idA, func(cfg *Config) {
+		cfg.OnPeerPath = func(peerID, endpoint string) {
+			if peerID == "node-b" {
+				pathCh <- endpoint
+			}
+		}
+	})
+	sockB := startSock(t, "node-b", idB)
+	sockA.UpdateNetmap(&api.Netmap{Peers: []api.NodeView{{
+		ID: "node-b", Hostname: "beta", IPv4: "100.120.0.2",
+		DiscoKey: idB.DiscoPublic, Endpoints: []string{"192.0.2.10:41820"},
+	}}})
+	sockB.UpdateNetmap(&api.Netmap{Peers: []api.NodeView{{
+		ID: "node-a", Hostname: "alpha", IPv4: "100.120.0.1",
+		DiscoKey: idA.DiscoPublic, Endpoints: sockA.Endpoints(),
+	}}})
+	sockA.mu.Lock()
+	sockA.paths["node-b"] = PathState{Type: PathWan, Endpoint: "192.0.2.10:41820"}
+	sockA.mu.Unlock()
+
+	if err := sockB.SendPeerMessage("node-a", disco.Message{
+		Type: disco.TypePayload, PayloadKind: "test", PayloadTotal: 1, PayloadData: []byte("hello"),
+	}); err != nil {
+		t.Fatalf("SendPeerMessage: %v", err)
+	}
+	want := sockB.LocalAddr().String()
+	select {
+	case got := <-pathCh:
+		if got != want {
+			t.Fatalf("OnPeerPath endpoint = %q, want %q", got, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnPeerPath callback")
+	}
+
+	// Second message from the same source endpoint must not re-fire OnPeerPath.
+	if err := sockB.SendPeerMessage("node-a", disco.Message{
+		Type: disco.TypePayload, PayloadKind: "test", PayloadTotal: 1, PayloadData: []byte("again"),
+	}); err != nil {
+		t.Fatalf("SendPeerMessage 2: %v", err)
+	}
+	select {
+	case got := <-pathCh:
+		t.Fatalf("unexpected duplicate OnPeerPath callback for unchanged endpoint %q", got)
+	case <-time.After(150 * time.Millisecond):
+	}
+}

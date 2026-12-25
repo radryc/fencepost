@@ -57,7 +57,7 @@ type Options struct {
 	FastPollInterval     time.Duration
 	PunchLeadTime        time.Duration
 	TUNName              string // TUN/Wintun interface name; "" / "off" disables the data plane
-	TUNMTU               int    // default 1280
+	TUNMTU               int    // default api.DefaultMTU (1200)
 	OTLPEndpoint         string // optional OTLP/HTTP metrics collector URL
 	OTLPInterval         time.Duration
 	OTLPExporter         *telemetry.Exporter                                   // optional test/embedding hook
@@ -112,6 +112,10 @@ type Daemon struct {
 	pq       *pqc.Transport
 	pqNodeID string
 
+	pqPersistMu            sync.Mutex
+	pqPersisted            map[string]persistedPQPeer
+	pqPersistedLocalNodeID string
+
 	dnsMu              sync.Mutex
 	dnsStarted         bool
 	dnsStarting        bool
@@ -153,7 +157,7 @@ func New(opts Options) (*Daemon, error) {
 	}
 	opts.TUNName = tunName
 	if opts.TUNMTU <= 0 {
-		opts.TUNMTU = 1280
+		opts.TUNMTU = api.DefaultMTU
 	}
 	if opts.OTLPInterval <= 0 {
 		opts.OTLPInterval = 30 * time.Second
@@ -218,6 +222,7 @@ func New(opts Options) (*Daemon, error) {
 	}
 	d.loadUpstreamDNS()
 	d.resolver.SetServedDomains(servedDomainsForNetmap(nil))
+	d.loadInitialPQState()
 	d.loadInitialState()
 	return d, nil
 }
@@ -530,6 +535,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	initCtx, initCancel := context.WithTimeout(runCtx, 20*time.Second)
 	if err := d.refresh(initCtx, true); err != nil {
 		d.log.Warn("initial control-plane sync failed", "error", d.formatError(err))
+		// The control plane frequently starts in parallel with clients after a
+		// host/cluster restart. Retry on the fast interval instead of sleeping
+		// for a full heartbeat window before the first successful sync.
+		d.setFastPollUntil(d.now().Add(time.Minute))
 	}
 	initCancel()
 	d.startDNS(runCtx)
@@ -829,6 +838,14 @@ func (d *Daemon) startDNS(ctx context.Context) {
 		if err := meshdns.ServeUDP(dnsCtx, pc, d.resolver); err != nil && dnsCtx.Err() == nil {
 			d.setDNSStatus(actualAddr, false, err.Error())
 			d.log.Warn("meshdns UDP server exited", "error", err)
+			dnsCancel()
+			_ = pc.Close()
+			d.dnsMu.Lock()
+			if d.dnsCancel != nil {
+				d.dnsStarted = false
+				d.dnsCancel = nil
+			}
+			d.dnsMu.Unlock()
 		}
 	}()
 	if tcpLn != nil {
@@ -1057,6 +1074,7 @@ func (d *Daemon) ensurePQ(id *keys.Identity) *pqc.Transport {
 	if d.pq != nil && d.pqNodeID == id.NodeID {
 		return d.pq
 	}
+	d.preparePQStateForNode(id.NodeID)
 	pub := id.NodeKey().PublicKey().Bytes()
 	var local [32]byte
 	copy(local[:], pub)
@@ -1088,7 +1106,7 @@ func (d *Daemon) handlePQDiscoMessage(peerID string, msg disco.Message) {
 	}
 	kind := pqc.MessageType(msg.PayloadKind)
 	switch kind {
-	case pqc.TypePropose, pqc.TypeAck, pqc.TypeCommit:
+	case pqc.TypePropose, pqc.TypeAck, pqc.TypeCommit, pqc.TypeReset:
 	default:
 		return
 	}
@@ -1107,6 +1125,7 @@ func (d *Daemon) handlePQDiscoMessage(peerID string, msg disco.Message) {
 func (d *Daemon) onPQCommit(peerID string, psk [32]byte, epoch uint64) {
 	if epoch == 0 {
 		d.log.Debug("PQ preshared key reset", "peer", peerID)
+		d.persistPQReset(peerID)
 		if eng := d.enginePtr(); eng != nil {
 			if err := eng.ClearPeerPSK(peerID); err != nil {
 				d.log.Debug("clear PQ preshared key failed", "peer", peerID, "error", err)
@@ -1115,6 +1134,7 @@ func (d *Daemon) onPQCommit(peerID string, psk [32]byte, epoch uint64) {
 		return
 	}
 	d.log.Debug("PQ preshared key committed", "peer", peerID, "epoch", epoch)
+	d.persistPQCommit(peerID, psk, epoch)
 	if eng := d.enginePtr(); eng != nil {
 		if err := eng.SetPeerPSK(peerID, psk); err != nil {
 			d.log.Debug("apply PQ preshared key failed", "peer", peerID, "error", err)
@@ -1147,16 +1167,22 @@ func (d *Daemon) syncPQPeers(nm *api.Netmap) {
 	if pq == nil || nm == nil {
 		return
 	}
-	desired := make(map[string]bool, len(nm.Peers))
+	desired := make(map[string]string, len(nm.Peers))
 	for _, p := range nm.Peers {
 		key, ok := decodeNodeKey(p.NodeKey)
 		if !ok {
 			continue
 		}
-		desired[p.ID] = true
+		desired[p.ID] = p.NodeKey
 		var psk [32]byte
 		var epoch uint64
-		if got, e, ok := pq.ActivePSK(p.ID); ok && e > 0 {
+		if got, e, ok := pq.ActivePSKForKey(p.ID, key); ok && e > 0 {
+			psk = got
+			epoch = e
+		} else if got, e, ok := d.persistedPSK(p.ID, p.NodeKey); ok {
+			// A one-sided daemon restart keeps the committed PSK/epoch so the
+			// peer that did not restart can still complete WireGuard
+			// handshakes immediately instead of waiting for a PQ RESET cycle.
 			psk = got
 			epoch = e
 		}
@@ -1165,9 +1191,13 @@ func (d *Daemon) syncPQPeers(nm *api.Netmap) {
 		}
 	}
 	for id := range pq.Epochs() {
-		if !desired[id] {
+		if _, ok := desired[id]; !ok {
 			pq.RemovePeer(id)
 		}
+	}
+	d.prunePersistedPQ(desired)
+	if eng := d.enginePtr(); eng != nil {
+		d.applyPQKeysToEngine(eng)
 	}
 }
 
@@ -1526,6 +1556,9 @@ func (d *Daemon) ensureMesh(id *keys.Identity) (*wgengine.MeshSock, error) {
 			default:
 			}
 		},
+		OnPeerPath: func(peerID, endpoint string) {
+			d.updateEnginePeerEndpoint(peerID, endpoint)
+		},
 		OnPeerMessage: func(peerID string, msg disco.Message) {
 			go d.handlePQDiscoMessage(peerID, msg)
 		},
@@ -1574,6 +1607,74 @@ func (d *Daemon) publishEndpoints(ctx context.Context, cl *client.Client, cfg *c
 	d.schedulePeerReprobes(mesh)
 	d.ensurePQRotations()
 	return nil
+}
+
+const stalePathReprobeAge = 2 * time.Minute
+
+// probeStalePeers checks peers whose direct path has not received an
+// authenticated packet recently and triggers a single background Disco probe to
+// detect silently expired NAT/WinNAT mappings.
+func (d *Daemon) probeStalePeers(mesh *wgengine.MeshSock, nm *api.Netmap, now time.Time) {
+	if nm == nil || len(nm.Peers) == 0 || mesh == nil {
+		return
+	}
+	paths := mesh.Paths()
+	bg := d.backgroundContext()
+	needsMissing := false
+	for _, peer := range nm.Peers {
+		if _, ok := mesh.Peer(peer.ID); !ok {
+			continue
+		}
+		path, ok := paths[peer.ID]
+		if !ok || path.Type == "" || path.Type == wgengine.PathNone {
+			needsMissing = true
+			continue
+		}
+		if path.Type == wgengine.PathRelay {
+			continue
+		}
+		if !path.LastRecv.IsZero() && now.Sub(path.LastRecv) < stalePathReprobeAge {
+			continue
+		}
+		d.probeMu.Lock()
+		if d.probingPeers == nil {
+			d.probingPeers = make(map[string]bool)
+		}
+		if d.probingPeers[peer.ID] {
+			d.probeMu.Unlock()
+			continue
+		}
+		d.probingPeers[peer.ID] = true
+		d.probeMu.Unlock()
+
+		go func(peerID string) {
+			defer func() {
+				d.probeMu.Lock()
+				delete(d.probingPeers, peerID)
+				d.probeMu.Unlock()
+			}()
+			if bg.Err() != nil {
+				return
+			}
+			d.mu.RLock()
+			suspended := d.suspended
+			d.mu.RUnlock()
+			if suspended || d.meshPtr() != mesh {
+				return
+			}
+			cctx, cancel := context.WithTimeout(bg, maxDaemonDuration(2*time.Second, 2*d.opts.DiscoProbeTimeout))
+			state, err := mesh.ProbePeer(cctx, peerID, nil, d.opts.DiscoProbeTimeout)
+			cancel()
+			if err != nil {
+				d.log.Debug("stale-path peer probe failed", "peer", peerID, "error", err)
+				return
+			}
+			d.updateEnginePeerEndpoint(peerID, state.Endpoint)
+		}(peer.ID)
+	}
+	if needsMissing {
+		d.scheduleMissingPathProbes(mesh, nm)
+	}
 }
 
 // scheduleMissingPathProbes asynchronously probes peers that have no path yet
@@ -2105,6 +2206,16 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 		d.ensureDataPlane(id, nil)
 	}
 
+	d.mu.RLock()
+	lastSync := time.Time{}
+	if d.status.LastSync != nil {
+		lastSync = *d.status.LastSync
+	}
+	prevNetmapVersion := d.status.NetmapVersion
+	prevPolicyVersion := d.status.PolicyVersion
+	prevKeyEpoch := d.status.KeyEpoch
+	d.mu.RUnlock()
+
 	hbCtx, hbCancel := context.WithTimeout(ctx, 15*time.Second)
 	hb, err := cl.Heartbeat(hbCtx, cfg.TenantID, cfg.NodeID, api.HeartbeatRequest{ClientVersion: version.Version})
 	hbCancel()
@@ -2118,15 +2229,9 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 	if hb.HeartbeatIntervalSeconds > 0 {
 		cfg.HeartbeatIntervalSeconds = hb.HeartbeatIntervalSeconds
 	}
-	d.mu.RLock()
-	lastSync := time.Time{}
-	if d.status.LastSync != nil {
-		lastSync = *d.status.LastSync
-	}
-	versionsChanged := hb.NetmapVersion != d.status.NetmapVersion ||
-		hb.PolicyVersion != d.status.PolicyVersion ||
-		hb.KeyEpoch != d.status.KeyEpoch
-	d.mu.RUnlock()
+	versionsChanged := hb.NetmapVersion != prevNetmapVersion ||
+		hb.PolicyVersion != prevPolicyVersion ||
+		hb.KeyEpoch != prevKeyEpoch
 	needMap := forceMap || lastSync.IsZero() || versionsChanged ||
 		now.Sub(lastSync) >= d.opts.MapRefreshInterval
 	if needMap {
@@ -2136,8 +2241,11 @@ func (d *Daemon) refresh(ctx context.Context, forceMap bool) error {
 		}
 		d.updateCacheExpiry(d.now().UTC())
 	}
-	if mesh != nil && len(hb.PendingPunches) > 0 {
-		d.handlePendingPunches(ctx, cl, cfg, hb, mesh)
+	if mesh != nil {
+		d.probeStalePeers(mesh, d.getNetmap(), now)
+		if len(hb.PendingPunches) > 0 {
+			d.handlePendingPunches(ctx, cl, cfg, hb, mesh)
+		}
 	}
 	d.ensurePQRotations()
 	return nil
@@ -2205,7 +2313,6 @@ func (d *Daemon) syncMap(ctx context.Context, cl *client.Client, cfg *client.Con
 		d.setLastError("save config: " + err.Error())
 		return err
 	}
-	d.resolver.Update(nm)
 	d.applyConfig(cfg)
 	d.applyNetmap(nm)
 	d.mu.Lock()

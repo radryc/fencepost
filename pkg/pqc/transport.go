@@ -218,8 +218,13 @@ func (t *Transport) SetChunkSize(n int) {
 func (t *Transport) RegisterPeer(peerID string, peerKey [32]byte, currentPSK [32]byte, epoch uint64) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if existing, ok := t.peerKeys[peerID]; ok && existing == peerKey && t.sessions[peerID] != nil {
-		return nil
+	if existing, ok := t.peerKeys[peerID]; ok {
+		if existing == peerKey && t.sessions[peerID] != nil {
+			return nil
+		}
+		// A changed peer NodeKey invalidates the previous key ratchet.
+		currentPSK = [32]byte{}
+		epoch = 0
 	}
 	sess, err := NewSession(t.localKey, peerKey, currentPSK, epoch)
 	if err != nil {
@@ -256,6 +261,21 @@ func (t *Transport) IsInitiator(peerID string) bool {
 func (t *Transport) ActivePSK(peerID string) ([32]byte, uint64, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	s := t.sessions[peerID]
+	if s == nil {
+		return [32]byte{}, 0, false
+	}
+	return s.ActivePSK(), s.ActiveEpoch(), true
+}
+
+// ActivePSKForKey returns the committed PSK and epoch only when peerID is
+// currently registered with peerKey.
+func (t *Transport) ActivePSKForKey(peerID string, peerKey [32]byte) ([32]byte, uint64, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.peerKeys[peerID] != peerKey {
+		return [32]byte{}, 0, false
+	}
 	s := t.sessions[peerID]
 	if s == nil {
 		return [32]byte{}, 0, false

@@ -21,6 +21,11 @@ const (
 	// DefaultListenPort is the default UDP port used by MeshSock.
 	DefaultListenPort = 41820
 
+	// DefaultMTU is the default WireGuard tunnel MTU. 1200 leaves enough
+	// headroom for WireGuard/IPv4/IPv6 overhead even when the outer path is a
+	// WSL2 vEthernet/NAT link with a 1280-byte MTU (1200 + 80 = 1280).
+	DefaultMTU = 1200
+
 	// APIVersion is the version of the HTTP wire protocol.
 	APIVersion = 1
 
