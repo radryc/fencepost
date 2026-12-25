@@ -209,3 +209,97 @@ func TestTransportRecoversWhenInitiatorRestarts(t *testing.T) {
 		t.Fatalf("after initiator restart A=%x/%d B=%x/%d", pskA, epochA, pskB, epochB)
 	}
 }
+
+func TestTransportDuplicateResetConverges(t *testing.T) {
+	keyA, keyB := testKeys()
+	var zero [32]byte
+	// Buffer chunks instead of delivering synchronously so we can simulate
+	// multi-endpoint fanout delivering two TypeReset replies.
+	var toA, toB []Chunk
+	ta := NewTransport(keyA, func(_ string, c Chunk) error {
+		toB = append(toB, c)
+		return nil
+	}, func(string, [32]byte, uint64) {})
+	tb := NewTransport(keyB, func(_ string, c Chunk) error {
+		toA = append(toA, c)
+		return nil
+	}, func(string, [32]byte, uint64) {})
+	ta.SetChunkSize(128)
+	tb.SetChunkSize(128)
+	if err := ta.RegisterPeer("b", keyB, zero, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tb.RegisterPeer("a", keyA, zero, 0); err != nil {
+		t.Fatal(err)
+	}
+	drain := func() {
+		for len(toA) > 0 || len(toB) > 0 {
+			for len(toB) > 0 {
+				c := toB[0]
+				toB = toB[1:]
+				if err := tb.HandleChunk("a", c); err != nil {
+					t.Fatalf("tb.HandleChunk: %v", err)
+				}
+			}
+			for len(toA) > 0 {
+				c := toA[0]
+				toA = toA[1:]
+				if err := ta.HandleChunk("b", c); err != nil {
+					t.Fatalf("ta.HandleChunk: %v", err)
+				}
+			}
+		}
+	}
+
+	// Bring both sides to epoch 2.
+	if err := ta.EnsureRotation("b"); err != nil {
+		t.Fatal(err)
+	}
+	drain()
+	if err := ta.Rotate("b"); err != nil {
+		t.Fatal(err)
+	}
+	drain()
+
+	// Responder restarts and loses state.
+	tb = NewTransport(keyB, func(_ string, c Chunk) error {
+		toA = append(toA, c)
+		return nil
+	}, func(string, [32]byte, uint64) {})
+	tb.SetChunkSize(128)
+	if err := tb.RegisterPeer("a", keyA, zero, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deliver two TypeReset messages back-to-back before B's ACK returns.
+	resetChunks, err := SplitMessage(Message{Type: TypeReset}, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range resetChunks {
+		if err := ta.HandleChunk("b", c); err != nil {
+			t.Fatalf("first RESET: %v", err)
+		}
+	}
+	firstPropose := append([]Chunk(nil), toB...)
+	toB = nil
+	for _, c := range resetChunks {
+		if err := ta.HandleChunk("b", c); err != nil {
+			t.Fatalf("second RESET: %v", err)
+		}
+	}
+	// Deliver the first proposal to B, then drain all replies (including the
+	// second proposal's retransmission) to completion.
+	for _, c := range firstPropose {
+		if err := tb.HandleChunk("a", c); err != nil {
+			t.Fatalf("deliver first propose: %v", err)
+		}
+	}
+	drain()
+
+	pskA, epochA, okA := ta.ActivePSK("b")
+	pskB, epochB, okB := tb.ActivePSK("a")
+	if !okA || !okB || epochA != 1 || epochB != 1 || pskA != pskB || pskA == zero {
+		t.Fatalf("after duplicate RESET A=%x/%d B=%x/%d", pskA, epochA, pskB, epochB)
+	}
+}

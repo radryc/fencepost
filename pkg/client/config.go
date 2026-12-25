@@ -45,19 +45,21 @@ type Config struct {
 
 // StatePaths describes files inside a Fencepost state directory.
 type StatePaths struct {
-	Dir        string
-	ConfigPath string
-	KeysPath   string
-	CachePath  string
+	Dir         string
+	ConfigPath  string
+	KeysPath    string
+	CachePath   string
+	PQStatePath string
 }
 
 // Paths returns the canonical file layout for dir.
 func Paths(dir string) StatePaths {
 	return StatePaths{
-		Dir:        dir,
-		ConfigPath: filepath.Join(dir, "config.yaml"),
-		KeysPath:   filepath.Join(dir, "keys.json"),
-		CachePath:  filepath.Join(dir, "netmap.cache.json"),
+		Dir:         dir,
+		ConfigPath:  filepath.Join(dir, "config.yaml"),
+		KeysPath:    filepath.Join(dir, "keys.json"),
+		CachePath:   filepath.Join(dir, "netmap.cache.json"),
+		PQStatePath: filepath.Join(dir, "pq-psks.json"),
 	}
 }
 

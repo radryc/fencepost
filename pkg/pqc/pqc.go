@@ -56,6 +56,14 @@ func ShouldInitiate(localNodeKey, peerNodeKey [32]byte) bool {
 	return bytes.Compare(localNodeKey[:], peerNodeKey[:]) < 0
 }
 
+// processedProposal remembers the ACK produced for a recently processed
+// PROPOSE so delayed retransmissions of an already-committed proposal stay
+// idempotent instead of looking like an initiator restart.
+type processedProposal struct {
+	ek  []byte
+	ack *Message
+}
+
 type pendingState struct {
 	epoch       uint64
 	basePSK     [32]byte
@@ -77,6 +85,7 @@ type Session struct {
 	activeEpoch uint64
 	pending     *pendingState
 	lastCommit  uint64
+	history     map[uint64]processedProposal
 }
 
 // NewSession creates a session for localPub and peerPub with the current
@@ -156,6 +165,27 @@ func (s *Session) resetLocked() {
 	s.activeEpoch = 0
 	s.pending = nil
 	s.lastCommit = 0
+	s.history = nil
+}
+
+const maxProposalHistory = 8
+
+func (s *Session) rememberProposalLocked(epoch uint64, ek []byte, ack *Message) {
+	if s.history == nil {
+		s.history = make(map[uint64]processedProposal)
+	}
+	s.history[epoch] = processedProposal{ek: append([]byte(nil), ek...), ack: cloneMessage(ack)}
+	if len(s.history) <= maxProposalHistory {
+		return
+	}
+	var oldest uint64
+	first := true
+	for e := range s.history {
+		if first || e < oldest {
+			oldest, first = e, false
+		}
+	}
+	delete(s.history, oldest)
 }
 
 // CommitMessage returns the COMMIT message for the current rotation if this
@@ -187,6 +217,9 @@ func (s *Session) Handle(msg Message) (*Message, error) {
 		if !s.initiator {
 			return nil, nil
 		}
+		if s.activeEpoch == 0 && s.pending != nil && s.pending.epoch == 1 && s.pending.propose != nil && s.pending.commit == nil {
+			return cloneMessage(s.pending.propose), nil
+		}
 		s.resetLocked()
 		return s.beginLocked()
 	default:
@@ -201,8 +234,16 @@ func (s *Session) handlePropose(msg Message) (*Message, error) {
 	if len(msg.EncapsulationKey) != mlkem.EncapsulationKeySize768 {
 		return nil, fmt.Errorf("pqc: invalid ML-KEM-768 encapsulation key length %d", len(msg.EncapsulationKey))
 	}
-	if s.pending != nil && msg.Epoch == s.pending.epoch && s.pending.ack != nil {
+	if s.pending != nil && msg.Epoch == s.pending.epoch && s.pending.ack != nil &&
+		s.pending.propose != nil && bytes.Equal(s.pending.propose.EncapsulationKey, msg.EncapsulationKey) {
 		return cloneMessage(s.pending.ack), nil // retransmission
+	}
+	if rec, ok := s.history[msg.Epoch]; ok && bytes.Equal(rec.ek, msg.EncapsulationKey) {
+		// Retransmission of a proposal whose ACK we already produced and
+		// committed (or superseded). Replay the same ACK so the initiator can
+		// retransmit its COMMIT, which handleCommit treats as idempotent. This
+		// must be checked before the epoch-1 restart reset below.
+		return cloneMessage(rec.ack), nil
 	}
 	if msg.Epoch != s.activeEpoch+1 {
 		// Epoch 1 from an active epoch means the initiator restarted and lost
@@ -238,6 +279,7 @@ func (s *Session) handlePropose(msg Message) (*Message, error) {
 		propose:   cloneMessage(&msg),
 		ack:       cloneMessage(ack),
 	}
+	s.rememberProposalLocked(msg.Epoch, msg.EncapsulationKey, ack)
 	return ack, nil
 }
 

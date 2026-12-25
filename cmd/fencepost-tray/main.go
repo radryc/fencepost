@@ -22,6 +22,7 @@ func main() {
 	fs.SetOutput(os.Stderr)
 	socket := fs.String("ipc-socket", ipc.DefaultSocketPath(), "fencepostd IPC socket path (env FENCEPOST_IPC_SOCKET)")
 	interval := fs.Duration("interval", time.Second, "event poll interval")
+	serviceAction := fs.String("service", "", "control Windows service: start, stop, or restart")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		if err == flag.ErrHelp {
@@ -31,6 +32,13 @@ func main() {
 	}
 	if *showVersion {
 		fmt.Println(version.String())
+		return
+	}
+	if *serviceAction != "" {
+		if err := runServiceAction(*serviceAction); err != nil {
+			fmt.Fprintln(os.Stderr, "fencepost-tray:", err)
+			os.Exit(1)
+		}
 		return
 	}
 	if *interval < 100*time.Millisecond {

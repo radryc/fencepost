@@ -25,11 +25,11 @@ import (
 
 // EngineConfig configures a WireGuard Engine.
 type EngineConfig struct {
-	NodeID        string
-	NodeKey       *ecdh.PrivateKey // WireGuard NodeKey private key
-	MeshSock      *MeshSock
-	InterfaceName string       // default "fp0"
-	MTU           int          // default 1280
+	NodeID         string
+	NodeKey        *ecdh.PrivateKey // WireGuard NodeKey private key
+	MeshSock       *MeshSock
+	InterfaceName  string       // default "fp0"
+	MTU            int          // default api.DefaultMTU (1200)
 	Tun            wgtun.Device // optional injected TUN (tests/embedding); created when nil
 	Logger         *slog.Logger
 	OnOSConfigured func() // called after OS interface/routes succeed, before split-DNS applies
@@ -55,9 +55,10 @@ type Engine struct {
 	dev          *device.Device
 	tunDev       wgtun.Device
 	filter       *fpfilter.Device
-	iface        string
-	peers        map[string]string // nodeID -> peer NodeKey as UAPI hex
-	peerPSKs     map[string][32]byte
+	iface         string
+	peers         map[string]string // nodeID -> peer NodeKey as UAPI hex
+	peerEndpoints map[string]string // nodeID -> last configured endpoint
+	peerPSKs      map[string][32]byte
 	planKey      string
 	routePlan    tunpkg.RoutePlan
 	osConfigErr  string
@@ -86,16 +87,17 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		cfg.InterfaceName = "fp0"
 	}
 	if cfg.MTU <= 0 {
-		cfg.MTU = 1280
+		cfg.MTU = api.DefaultMTU
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
 	return &Engine{
-		cfg:      cfg,
-		logger:   cfg.Logger,
-		peers:    make(map[string]string),
-		peerPSKs: make(map[string][32]byte),
+		cfg:           cfg,
+		logger:        cfg.Logger,
+		peers:         make(map[string]string),
+		peerEndpoints: make(map[string]string),
+		peerPSKs:      make(map[string][32]byte),
 	}, nil
 }
 
@@ -126,6 +128,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		e.iface = e.cfg.InterfaceName
 		e.managedTun = true
 		e.peers = make(map[string]string)
+		e.peerEndpoints = make(map[string]string)
 		e.peerPSKs = make(map[string][32]byte)
 		e.started = true
 		e.mu.Unlock()
@@ -169,6 +172,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.iface = iface
 	e.managedTun = managedTun
 	e.peers = make(map[string]string)
+	e.peerEndpoints = make(map[string]string)
 	e.peerPSKs = make(map[string][32]byte)
 	e.started = true
 	e.mu.Unlock()
@@ -203,6 +207,7 @@ func (e *Engine) Close() error {
 	e.filter = nil
 	e.started = false
 	e.peers = make(map[string]string)
+	e.peerEndpoints = make(map[string]string)
 	e.peerPSKs = make(map[string][32]byte)
 	e.planKey = ""
 	e.routePlan = tunpkg.RoutePlan{}
@@ -235,6 +240,14 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 	dev := e.dev
 	kernel := e.kernel
 	started := e.started
+	existingPeers := make(map[string]string, len(e.peers))
+	for k, v := range e.peers {
+		existingPeers[k] = v
+	}
+	existingEndpoints := make(map[string]string, len(e.peerEndpoints))
+	for k, v := range e.peerEndpoints {
+		existingEndpoints[k] = v
+	}
 	existingPSKs := make(map[string][32]byte, len(e.peerPSKs))
 	for k, v := range e.peerPSKs {
 		existingPSKs[k] = v
@@ -253,11 +266,19 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 		paths = e.cfg.MeshSock.Paths()
 		relayEnabled = e.cfg.MeshSock.RelayEnabled()
 	}
-	var kernelPeers []kernelwg.PeerConfig
-	var b strings.Builder
-	b.WriteString("replace_peers=true\n")
+	type desiredPeer struct {
+		node     api.NodeView
+		pubHex   string
+		ip       netip.Addr
+		endpoint string
+		allowed  []string
+	}
+	desired := make([]desiredPeer, 0, len(nm.Peers))
+	desiredPubs := make(map[string]bool, len(nm.Peers))
 	newPeers := make(map[string]string, len(nm.Peers))
+	newEndpoints := make(map[string]string, len(nm.Peers))
 	newPSKs := make(map[string][32]byte)
+	var kernelPeers []kernelwg.PeerConfig
 	for _, p := range nm.Peers {
 		if p.NodeKey == "" || p.IPv4 == "" {
 			continue
@@ -272,22 +293,15 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 			continue
 		}
 		newPeers[p.ID] = pubHex
-		b.WriteString("public_key=" + pubHex + "\n")
-		if psk, ok := existingPSKs[p.ID]; ok {
-			b.WriteString("preshared_key=" + hex.EncodeToString(psk[:]) + "\n")
-			newPSKs[p.ID] = psk
-		}
+		desiredPubs[pubHex] = true
 		endpoint := choosePeerEndpoint(p, paths[p.ID], relayEnabled)
 		if endpoint != "" {
-			b.WriteString("endpoint=" + endpoint + "\n")
-			b.WriteString("persistent_keepalive_interval=25\n")
+			newEndpoints[p.ID] = endpoint
 		}
 		allowed := make([]string, 0, 4+len(p.AdvertiseRoutes))
-		b.WriteString("allowed_ip=" + ip.String() + "/32\n")
 		allowed = append(allowed, ip.String()+"/32")
 		if p.IPv6 != "" {
 			if ip6, err := netip.ParseAddr(p.IPv6); err == nil && ip6.Is6() {
-				b.WriteString("allowed_ip=" + ip6.String() + "/128\n")
 				allowed = append(allowed, ip6.String()+"/128")
 			}
 		}
@@ -296,13 +310,46 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 			if err != nil || pfx.Bits() == 0 {
 				continue
 			}
-			b.WriteString("allowed_ip=" + pfx.Masked().String() + "\n")
 			allowed = append(allowed, pfx.Masked().String())
 		}
 		if p.ExitNode && p.ID == exitNode {
-			b.WriteString("allowed_ip=0.0.0.0/0\n")
-			b.WriteString("allowed_ip=::/0\n")
 			allowed = append(allowed, "0.0.0.0/0", "::/0")
+		}
+		desired = append(desired, desiredPeer{
+			node:     p,
+			pubHex:   pubHex,
+			ip:       ip,
+			endpoint: endpoint,
+			allowed:  allowed,
+		})
+	}
+	var b strings.Builder
+	for _, oldPub := range existingPeers {
+		if !desiredPubs[oldPub] {
+			b.WriteString("public_key=" + oldPub + "\n")
+			b.WriteString("remove=true\n")
+		}
+	}
+	for _, dp := range desired {
+		p := dp.node
+		pubHex := dp.pubHex
+		b.WriteString("public_key=" + pubHex + "\n")
+		if psk, ok := existingPSKs[p.ID]; ok {
+			b.WriteString("preshared_key=" + hex.EncodeToString(psk[:]) + "\n")
+			newPSKs[p.ID] = psk
+		}
+		existed := existingPeers[p.ID] == pubHex
+		if dp.endpoint != "" {
+			// Avoid overwriting wireguard-go's live roamed endpoint on
+			// unrelated netmap refreshes.
+			if !existed || existingEndpoints[p.ID] != dp.endpoint {
+				b.WriteString("endpoint=" + dp.endpoint + "\n")
+			}
+			b.WriteString("persistent_keepalive_interval=25\n")
+		}
+		b.WriteString("replace_allowed_ips=true\n")
+		for _, aip := range dp.allowed {
+			b.WriteString("allowed_ip=" + aip + "\n")
 		}
 		if kernel != nil {
 			pubKeyB64, err := kernelwg.HexToBase64(pubHex)
@@ -311,21 +358,24 @@ func (e *Engine) UpdateNetmap(nm *api.Netmap) error {
 			}
 			psk, hasPSK := existingPSKs[p.ID]
 			kernelPeers = append(kernelPeers, kernelwg.PeerConfig{
-				NodeID: p.ID, PublicKey: pubKeyB64, Endpoint: endpoint,
-				AllowedIPs: allowed, PSK: psk, HasPSK: hasPSK,
+				NodeID: p.ID, PublicKey: pubKeyB64, Endpoint: dp.endpoint,
+				AllowedIPs: dp.allowed, PSK: psk, HasPSK: hasPSK,
 			})
 		}
 	}
-	b.WriteString("\n")
 	if kernel != nil {
 		if err := kernel.SyncPeers(context.Background(), kernelPeers); err != nil {
 			return fmt.Errorf("wgengine: configure kernel WireGuard peers: %w", err)
 		}
-	} else if err := dev.IpcSet(b.String()); err != nil {
-		return fmt.Errorf("wgengine: configure peers: %w", err)
+	} else if b.Len() > 0 {
+		b.WriteString("\n")
+		if err := dev.IpcSet(b.String()); err != nil {
+			return fmt.Errorf("wgengine: configure peers: %w", err)
+		}
 	}
 	e.mu.Lock()
 	e.peers = newPeers
+	e.peerEndpoints = newEndpoints
 	e.peerPSKs = newPSKs
 	e.lastNetmap = nm
 	e.mu.Unlock()
@@ -613,12 +663,22 @@ func (e *Engine) SetPeerEndpoint(nodeID, endpoint string) error {
 		if err := kernel.SetEndpoint(context.Background(), pubKeyB64, endpoint); err != nil {
 			return fmt.Errorf("wgengine: update kernel endpoint for %s: %w", nodeID, err)
 		}
+		e.mu.Lock()
+		if cur, exists := e.peers[nodeID]; exists && cur == pubHex {
+			e.peerEndpoints[nodeID] = endpoint
+		}
+		e.mu.Unlock()
 		return nil
 	}
 	cfg := "public_key=" + pubHex + "\nendpoint=" + endpoint + "\npersistent_keepalive_interval=25\n\n"
 	if err := dev.IpcSet(cfg); err != nil {
 		return fmt.Errorf("wgengine: update endpoint for %s: %w", nodeID, err)
 	}
+	e.mu.Lock()
+	if cur, exists := e.peers[nodeID]; exists && cur == pubHex {
+		e.peerEndpoints[nodeID] = endpoint
+	}
+	e.mu.Unlock()
 	return nil
 }
 

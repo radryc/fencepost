@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/radryc/fencepost/pkg/api"
 	"github.com/radryc/fencepost/pkg/client"
 	"github.com/radryc/fencepost/pkg/daemon"
 	"github.com/radryc/fencepost/pkg/ipc"
@@ -72,7 +73,7 @@ func splitList(v string) []string {
 
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	defaultMTU := 1280
+	defaultMTU := api.DefaultMTU
 	if v := envOr("FENCEPOST_MTU", ""); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {

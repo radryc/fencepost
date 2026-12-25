@@ -16,6 +16,7 @@ import (
 
 	"github.com/radryc/fencepost/pkg/api"
 	"github.com/radryc/fencepost/pkg/client"
+	"github.com/radryc/fencepost/pkg/doctor"
 	"github.com/radryc/fencepost/pkg/keys"
 	"github.com/radryc/fencepost/pkg/version"
 )
@@ -705,41 +706,15 @@ func cmdStatus(args []string) error {
 }
 
 func formatAge(d time.Duration) string {
-	if d < 0 {
-		d = 0
-	}
-	if d < time.Minute {
-		return fmt.Sprintf("%ds ago", int(d/time.Second))
-	}
-	if d < time.Hour {
-		return fmt.Sprintf("%dm ago", int(d/time.Minute))
-	}
-	if d < 24*time.Hour {
-		return fmt.Sprintf("%dh ago", int(d/time.Hour))
-	}
-	return fmt.Sprintf("%dd ago", int(d/(24*time.Hour)))
-}
-
-type doctorCheck struct {
-	Status string
-	Name   string
-	Detail string
-	Fix    string
+	return doctor.FormatAge(d)
 }
 
 func doctorHints() (statePermHint, dataPlaneHint, dnsHint string) {
-	if runtime.GOOS == "windows" {
-		return "run as Administrator or let FencepostService manage C:\\ProgramData\\Fencepost",
-			"run FencepostService as Administrator with wintun.dll installed alongside fencepostd.exe",
-			"ensure FencepostService has Administrator rights to manage Windows NRPT split-DNS rules"
-	}
-	return "fix directory ownership/permissions (the daemon uses /var/lib/fencepost owned by root)",
-		"run fencepostd as root/with CAP_NET_ADMIN and verify uplink/netlink configuration",
-		"ensure systemd-resolved or resolvconf is available and fencepostd has permission to update it"
+	return doctor.Hints()
 }
 
 func isDaemonManagedAccessErr(err error) bool {
-	return err != nil && (errors.Is(err, os.ErrPermission) || os.IsPermission(err))
+	return doctor.IsDaemonManagedAccessErr(err)
 }
 
 func cmdDoctor(args []string) error {
@@ -753,272 +728,26 @@ func cmdDoctor(args []string) error {
 	if len(pos) != 0 {
 		return errors.New("usage: fencepost doctor [--state-dir <dir>] [--ipc-socket <path>]")
 	}
-	daemonStatus := tryDaemonStatus(*ipcSocket)
-	paths := client.Paths(client.ResolveStateDir(*stateDir))
-	statePermHint, dataPlaneHint, dnsHint := doctorHints()
-	var checks []doctorCheck
-	add := func(status, name, detail, fix string) {
-		checks = append(checks, doctorCheck{Status: status, Name: name, Detail: detail, Fix: fix})
-	}
-
-	// 1. State directory.
-	dirOK := false
-	daemonManaged := false
-	if info, err := os.Stat(paths.Dir); err != nil {
-		if isDaemonManagedAccessErr(err) && daemonStatus != nil {
-			daemonManaged = true
-			add("PASS", "State directory", fmt.Sprintf("%s is managed by running fencepostd", paths.Dir), "")
-		} else {
-			add("FAIL", "State directory", fmt.Sprintf("%s does not exist or is not readable", paths.Dir), "run `fencepost join <invite-link>` or `fencepost up` to initialize it")
-		}
-	} else if !info.IsDir() {
-		add("FAIL", "State directory", fmt.Sprintf("%s is not a directory", paths.Dir), "set --state-dir to a writable directory")
-	} else if f, err := os.CreateTemp(paths.Dir, ".doctor-*"); err != nil {
-		if isDaemonManagedAccessErr(err) && daemonStatus != nil {
-			daemonManaged = true
-			add("PASS", "State directory", fmt.Sprintf("%s is managed by running fencepostd", paths.Dir), "")
-		} else {
-			add("FAIL", "State directory", fmt.Sprintf("%s is not writable: %v", paths.Dir, err), statePermHint)
-		}
-	} else {
-		name := f.Name()
-		f.Close()
-		os.Remove(name)
-		dirOK = true
-		add("PASS", "State directory", fmt.Sprintf("%s is writable", paths.Dir), "")
-	}
-
-	// 2. Local keys.
-	var id *keys.Identity
-	if dirOK {
-		loaded, err := keys.Load(paths.KeysPath)
-		if err != nil {
-			if isDaemonManagedAccessErr(err) && daemonStatus != nil && daemonStatus.Enrolled {
-				daemonManaged = true
-				add("PASS", "Machine keys", fmt.Sprintf("managed by running fencepostd (node %s)", daemonStatus.NodeID), "")
-			} else if os.IsNotExist(err) {
-				add("FAIL", "Machine keys", "keys.json not found", "run `fencepost join <invite-link>` to generate keys and enroll")
-			} else {
-				add("FAIL", "Machine keys", fmt.Sprintf("keys.json is unreadable: %v", err), "re-enroll with `fencepost join <invite-link>`")
-			}
-		} else {
-			id = loaded
-			add("PASS", "Machine keys", fmt.Sprintf("MachineKey, NodeKey, and DiscoKey present (node %s)", loaded.NodeID), "")
-		}
-	} else if daemonManaged && daemonStatus != nil && daemonStatus.Enrolled {
-		add("PASS", "Machine keys", fmt.Sprintf("managed by running fencepostd (node %s)", daemonStatus.NodeID), "")
-	} else {
-		add("WARN", "Machine keys", "skipped until the state directory is usable", "")
-	}
-
-	// 3. Enrollment config.
-	cfg, cfgErr := loadConfigOrEmpty(paths.ConfigPath)
-	enrolled := false
-	controlURL := ""
-	useDaemonAuth := false
-	if cfgErr != nil {
-		if (daemonManaged || isDaemonManagedAccessErr(cfgErr)) && daemonStatus != nil && daemonStatus.Enrolled && daemonStatus.ControlURL != "" {
-			enrolled = true
-			useDaemonAuth = true
-			controlURL = daemonStatus.ControlURL
-			add("PASS", "Configuration", fmt.Sprintf("enrolled as %s in tenant %s at %s (via fencepostd)", daemonStatus.Hostname, daemonStatus.TenantID, daemonStatus.ControlURL), "")
-		} else {
-			add("FAIL", "Configuration", fmt.Sprintf("config.yaml is unreadable: %v", cfgErr), "re-enroll with `fencepost join <invite-link>`")
-		}
-	} else if !cfg.Enrolled || cfg.ControlURL == "" || cfg.TenantID == "" || cfg.NodeID == "" {
-		if daemonManaged && daemonStatus != nil && daemonStatus.Enrolled && daemonStatus.ControlURL != "" {
-			enrolled = true
-			useDaemonAuth = true
-			controlURL = daemonStatus.ControlURL
-			add("PASS", "Configuration", fmt.Sprintf("enrolled as %s in tenant %s at %s (via fencepostd)", daemonStatus.Hostname, daemonStatus.TenantID, daemonStatus.ControlURL), "")
-		} else {
-			add("FAIL", "Configuration", "this device is not enrolled", "run `fencepost join <invite-link>` or `fencepost up --auth-key-file <path>`")
-		}
-	} else {
-		enrolled = true
-		controlURL = cfg.ControlURL
-		add("PASS", "Configuration", fmt.Sprintf("enrolled as %s in tenant %s at %s", cfg.Hostname, cfg.TenantID, cfg.ControlURL), "")
-	}
-
-	// 4. Control-plane reachability and node authentication.
-	healthOK := false
-	if enrolled {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := checkHealth(ctx, controlURL)
-		cancel()
-		if err != nil {
-			add("FAIL", "Control plane", fmt.Sprintf("cannot reach %s/healthz: %v", controlURL, formatError(err)), "check internet connectivity, DNS, proxy/firewall, and the configured control URL")
-		} else {
-			healthOK = true
-			add("PASS", "Control plane", fmt.Sprintf("%s/healthz responded OK", controlURL), "")
-		}
-	} else {
-		add("WARN", "Control plane", "skipped until this device is enrolled", "")
-	}
-
-	if enrolled && healthOK && id != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		cl := client.New(cfg.ControlURL, id)
-		nm, etag, err := cl.GetMap(ctx, cfg.TenantID, cfg.NodeID, cfg.LastETag)
-		cancel()
-		if err != nil {
-			var apiErr *api.Error
-			if errors.As(err, &apiErr) && (apiErr.Revoked || apiErr.Status == http.StatusUnauthorized || apiErr.Code == "node_not_found") {
-				add("FAIL", "Node authentication", "the control plane rejected this node's key (revoked or unknown device)", "run `fencepost join <invite-link>` again or ask your tenant admin to re-enroll this device")
-			} else {
-				add("FAIL", "Node authentication", fmt.Sprintf("signed netmap request failed: %s", formatError(err)), "check network connectivity, system clock accuracy, and the control URL")
-			}
-		} else if nm == nil {
-			add("PASS", "Node authentication", fmt.Sprintf("MachineKey signature accepted; cached netmap still current (etag %s)", etag), "")
-		} else {
-			add("PASS", "Node authentication", fmt.Sprintf("MachineKey signature accepted; %d peer(s) visible", len(nm.Peers)), "")
-		}
-	} else if enrolled && (useDaemonAuth || daemonManaged) && daemonStatus != nil {
-		if daemonStatus.Revoked || daemonStatus.KeyRejected {
-			add("FAIL", "Node authentication", "the control plane rejected this node's key (revoked or unknown device)", "run `fencepost join <invite-link>` again or ask your tenant admin to re-enroll this device")
-		} else if daemonStatus.Connected {
-			add("PASS", "Node authentication", fmt.Sprintf("authenticated via fencepostd; %d peer(s) visible", daemonStatus.Peers), "")
-		} else {
-			add("WARN", "Node authentication", "fencepostd is not currently connected to verify authentication", "check connectivity to the control plane and run `fencepost up`")
-		}
-	}
-
-	// 5. Offline cache freshness.
-	if cached, err := client.LoadCache(paths.CachePath); err != nil {
-		if (daemonManaged || isDaemonManagedAccessErr(err)) && daemonStatus != nil && daemonStatus.Enrolled {
-			if daemonStatus.CacheExpired {
-				add("WARN", "Offline netmap cache", fmt.Sprintf("%d peer(s) cached via fencepostd (expired)", daemonStatus.Peers), "connect to the internet and run `fencepost sync` to refresh the netmap")
-			} else {
-				add("PASS", "Offline netmap cache", fmt.Sprintf("%d peer(s) cached via fencepostd", daemonStatus.Peers), "")
-			}
-		} else if os.IsNotExist(err) {
-			if daemonManaged && daemonStatus != nil && daemonStatus.Enrolled {
-				add("PASS", "Offline netmap cache", fmt.Sprintf("%d peer(s) cached via fencepostd", daemonStatus.Peers), "")
-			} else {
-				add("WARN", "Offline netmap cache", "no cached netmap yet", "run `fencepost sync` while connected to the control plane")
-			}
-		} else {
-			add("WARN", "Offline netmap cache", fmt.Sprintf("cache file is unreadable: %v", err), "run `fencepost sync` to rewrite it")
-		}
-	} else {
-		maxH := cfg.MaxOfflineCacheHours
-		if maxH <= 0 {
-			maxH = cached.MaxOfflineCacheHours
-		}
-		if maxH <= 0 {
-			maxH = 24
-		}
-		age := time.Since(cfg.LastSync)
-		if cfg.LastSync.IsZero() {
-			if info, statErr := os.Stat(paths.CachePath); statErr == nil {
-				age = time.Since(info.ModTime())
-			}
-		}
-		if age > time.Duration(maxH)*time.Hour {
-			add("WARN", "Offline netmap cache", fmt.Sprintf("%d peer(s) cached %s (older than the %dh offline window)", len(cached.Peers), formatAge(age), maxH), "connect to the internet and run `fencepost sync` to refresh the netmap")
-		} else {
-			add("PASS", "Offline netmap cache", fmt.Sprintf("%d peer(s) cached %s (offline valid for %dh)", len(cached.Peers), formatAge(age), maxH), "")
-		}
-	}
-
-	// 6. Daemon, data plane, and MeshDNS.
-	if daemonStatus == nil {
-		add("WARN", "Daemon", "fencepostd is not running (local state only)", "start fencepostd (or the packaged fencepost service) to connect the VPN and serve MeshDNS")
-		add("WARN", "Data plane", "inactive because fencepostd is not running", dataPlaneHint)
-		add("WARN", "MeshDNS", "inactive because fencepostd is not running", "start fencepostd with --dns-listen 100.120.0.53:53")
-	} else {
-		switch {
-		case daemonStatus.Revoked || daemonStatus.KeyRejected:
-			detail := "node is revoked or its key was rejected"
-			if daemonStatus.LastError != "" {
-				detail += ": " + daemonStatus.LastError
-			}
-			add("FAIL", "Daemon", detail, "run `fencepost join <invite-link>` to re-enroll this device")
-		case daemonStatus.Connected:
-			hb := "not yet"
-			if daemonStatus.LastHeartbeat != nil {
-				hb = formatAge(time.Since(*daemonStatus.LastHeartbeat))
-			}
-			add("PASS", "Daemon", fmt.Sprintf("fencepostd running and connected (last heartbeat %s)", hb), "")
-		default:
-			detail := "fencepostd running but disconnected"
-			if daemonStatus.LastError != "" {
-				detail += ": " + daemonStatus.LastError
-			}
-			add("WARN", "Daemon", detail, "check connectivity to the control plane and run `fencepost up`")
-		}
-
-		if daemonStatus.OSConfigError != "" {
-			add("FAIL", "Routes", daemonStatus.OSConfigError, dataPlaneHint)
-		}
-		if daemonStatus.DataPlaneActive {
-			detail := fmt.Sprintf("TUN %s up, %d WireGuard peer(s)", daemonStatus.TUNInterface, daemonStatus.DataPlanePeers)
-			if len(daemonStatus.Routes) > 0 {
-				detail += ", routes " + strings.Join(daemonStatus.Routes, ",")
-			}
-			if len(daemonStatus.ExcludedUplinks) > 0 {
-				detail += "; overlap-safe split routes for " + strings.Join(daemonStatus.ExcludedUplinks, ",")
-			}
-			add("PASS", "Data plane", detail, "")
-		} else if daemonStatus.DataPlaneLastError != "" {
-			add("FAIL", "Data plane", "unavailable: "+daemonStatus.DataPlaneLastError, dataPlaneHint)
-		} else {
-			add("WARN", "Data plane", "disabled or not started: "+daemonStatus.DataPlane, "ensure fencepostd is enrolled and starts with --tun fp0 (not --tun off)")
-		}
-		if daemonStatus.DNSConfigError != "" {
-			add("FAIL", "Split DNS", daemonStatus.DNSConfigError, dnsHint)
-		} else if len(daemonStatus.DNSDomains) > 0 {
-			add("PASS", "Split DNS", fmt.Sprintf("%s via %s", strings.Join(daemonStatus.DNSDomains, ", "), daemonStatus.MeshDNSIP), "")
-		}
-		if daemonStatus.DNSRunning {
-			add("PASS", "MeshDNS", fmt.Sprintf("listening on %s", daemonStatus.DNSListenAddr), "")
-		} else if daemonStatus.DNSLastError != "" {
-			add("WARN", "MeshDNS", "disabled: "+daemonStatus.DNSLastError, "ensure fencepostd can bind the MeshDNS address/port or adjust --dns-listen")
-		} else {
-			add("WARN", "MeshDNS", "disabled", "start fencepostd with --dns-listen 100.120.0.53:53")
-		}
-	}
-
-	fails, warns := 0, 0
-	for _, c := range checks {
+	report := doctor.Run(context.Background(), doctor.Options{
+		StateDir:   *stateDir,
+		IPCSocket:  ipcSocketFor(*ipcSocket),
+		ProbePeers: false,
+	})
+	for _, c := range report.Checks {
 		fmt.Printf("[%s] %-22s %s\n", c.Status, c.Name, c.Detail)
-		if c.Status != "PASS" && c.Fix != "" {
+		if c.Status != doctor.StatusPass && c.Fix != "" {
 			fmt.Printf("       fix: %s\n", c.Fix)
-		}
-		switch c.Status {
-		case "FAIL":
-			fails++
-		case "WARN":
-			warns++
 		}
 	}
 	fmt.Println()
-	if fails > 0 {
-		fmt.Printf("%d check(s) failed, %d warning(s).\n", fails, warns)
+	if report.Fails > 0 {
+		fmt.Printf("%d check(s) failed, %d warning(s).\n", report.Fails, report.Warns)
 		return silentExit(1)
 	}
-	if warns > 0 {
-		fmt.Printf("Core checks passed; %d warning(s) above.\n", warns)
+	if report.Warns > 0 {
+		fmt.Printf("Core checks passed; %d warning(s) above.\n", report.Warns)
 	} else {
 		fmt.Println("All checks passed.")
-	}
-	return nil
-}
-
-func checkHealth(ctx context.Context, base string) error {
-	url := strings.TrimRight(base, "/") + "/healthz"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return nil
 }

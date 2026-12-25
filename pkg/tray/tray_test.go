@@ -2,11 +2,16 @@ package tray
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/radryc/fencepost/pkg/api"
+	"github.com/radryc/fencepost/pkg/ipc"
 )
 
 type fakeSource struct {
@@ -247,5 +252,46 @@ func TestSummarizeStatus(t *testing.T) {
 	}, nil)
 	if snap.State != StateConnected || !strings.Contains(snap.Tooltip, "1/2 peers online") || !strings.Contains(snap.Detail, "1/2 peers online") {
 		t.Fatalf("mixed peer count = %+v", snap)
+	}
+}
+
+func TestIPCClientPing(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "fencepostd.sock")
+	if runtime.GOOS == "windows" {
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		sock = `\\.\pipe\fencepost-tray-ping-` + hex.EncodeToString(b[:])
+	}
+	ln, err := ipc.Listen(sock, 0o660)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = ipc.Serve(ctx, ln, func(_ context.Context, req api.IPCRequest) api.IPCResponse {
+			if req.Command != api.IPCCommandPing {
+				return api.IPCResponse{OK: false, Error: "unexpected command"}
+			}
+			if req.Target == "fail-node" {
+				return api.IPCResponse{OK: false, Error: "timeout waiting for pong"}
+			}
+			return api.IPCResponse{OK: true, Message: "pong from " + req.Target}
+		})
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	cl := IPCClient{Socket: sock}
+	resp, err := cl.Ping(context.Background(), "alpha")
+	if err != nil || resp == nil || !strings.Contains(resp.Message, "pong from alpha") {
+		t.Fatalf("Ping(alpha) = %+v, %v", resp, err)
+	}
+	resp, err = cl.Ping(context.Background(), "fail-node")
+	if err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("Ping(fail-node) = %+v, %v, want timeout error", resp, err)
 	}
 }

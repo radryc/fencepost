@@ -4,10 +4,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/radryc/fencepost/pkg/tray"
 )
+
+func runServiceAction(action string) error {
+	return errors.New("service control is only supported on Windows")
+}
 
 func runTray(ctx context.Context, sock string, interval time.Duration) error {
 	mon := &tray.Monitor{

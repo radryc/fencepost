@@ -59,6 +59,7 @@ type Config struct {
 	Now                func() time.Time
 	OnUpdate           func() // called after the published endpoint list changes
 	OnUnknownPeer      func() // called (debounced) when an unknown peer sends a Disco ping
+	OnPeerPath         func(peerID, endpoint string)
 	OnPeerMessage      func(peerID string, msg disco.Message)
 	RelayURL           string             // optional ws(s):// relay fallback endpoint
 	MachineKey         ed25519.PrivateKey // authenticates relay WebSocket handshakes
@@ -116,21 +117,21 @@ type MeshSock struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu            sync.RWMutex
-	started       bool
-	peers         map[string]PeerInfo
-	discoToPeer   map[[32]byte]string
-	nodeKeyToPeer map[[32]byte]string
-	paths         map[string]PathState
-	endpoints     []string
-	reflexive     netip.AddrPort
-	mapping       nat.MappingBehavior
+	mu                 sync.RWMutex
+	started            bool
+	peers              map[string]PeerInfo
+	discoToPeer        map[[32]byte]string
+	nodeKeyToPeer      map[[32]byte]string
+	paths              map[string]PathState
+	endpoints          []string
+	reflexive          netip.AddrPort
+	mapping            nat.MappingBehavior
 	lastNotified       []string
 	lastNotify         time.Time
 	lastUnknownRefresh time.Time
 	pendingSTUN        map[[12]byte]chan stunResult
-	pendingProbes map[string]pendingProbe
-	mapped        netip.AddrPort
+	pendingProbes      map[string]pendingProbe
+	mapped             netip.AddrPort
 
 	bindCh     chan wgPacket
 	bindClosed chan struct{}
@@ -1063,12 +1064,15 @@ func (m *MeshSock) handleDisco(packet []byte, from net.Addr) bool {
 	case disco.TypePing:
 		m.mu.Lock()
 		peerID, known := m.discoToPeer[senderPub]
+		pathChanged := false
 		if known {
-			path := m.paths[peerID]
-			path.LastRecv = now
-			m.paths[peerID] = path
+			pathChanged = m.recordDirectPathLocked(peerID, fromAP, now)
 		}
+		onPeerPath := m.cfg.OnPeerPath
 		m.mu.Unlock()
+		if pathChanged && onPeerPath != nil {
+			go onPeerPath(peerID, fromAP.String())
+		}
 		if !known {
 			m.notifyUnknownPeer()
 			return true
@@ -1090,22 +1094,42 @@ func (m *MeshSock) handleDisco(packet []byte, from net.Addr) bool {
 	case disco.TypePayload:
 		m.mu.Lock()
 		peerID, known := m.discoToPeer[senderPub]
+		pathChanged := false
 		if known {
-			path := m.paths[peerID]
-			path.LastRecv = now
-			if path.Endpoint == "" {
-				path.Endpoint = fromAP.String()
-				path.Type = classifyEndpoint(fromAP.Addr())
-			}
-			m.paths[peerID] = path
+			pathChanged = m.recordDirectPathLocked(peerID, fromAP, now)
 		}
+		onPeerPath := m.cfg.OnPeerPath
 		cb := m.cfg.OnPeerMessage
 		m.mu.Unlock()
+		if pathChanged && onPeerPath != nil {
+			go onPeerPath(peerID, fromAP.String())
+		}
 		if known && cb != nil {
 			cb(peerID, msg)
 		}
 	}
 	return true
+}
+
+// recordDirectPathLocked records an authenticated direct UDP source address as
+// the peer's current path and reports whether the endpoint changed. The observed
+// source is authoritative for replies: advertised endpoints may be unreachable
+// from the peer's current network (for example Windows WSL vEthernet vs.
+// LAN/NAT endpoints), and a stale path endpoint would otherwise prevent Disco
+// control messages such as PQ RESET from reaching the peer after a one-sided
+// restart.
+func (m *MeshSock) recordDirectPathLocked(peerID string, fromAP netip.AddrPort, now time.Time) bool {
+	if peerID == "" || !fromAP.IsValid() || fromAP.Port() == 0 {
+		return false
+	}
+	path := m.paths[peerID]
+	ep := fromAP.String()
+	changed := path.Endpoint != ep
+	path.LastRecv = now
+	path.Endpoint = ep
+	path.Type = classifyEndpoint(fromAP.Addr())
+	m.paths[peerID] = path
+	return changed
 }
 
 // SendPeerMessage sends an authenticated payload message to a known peer over
@@ -1381,6 +1405,11 @@ func isSpecificHost(addr string) bool {
 
 func skipInterface(name string) bool {
 	n := strings.ToLower(name)
+	// Windows Hyper-V/WSL switches are named "vEthernet (...)" and must not be
+	// caught by the Linux container "veth*" prefix check.
+	if strings.HasPrefix(n, "vethernet") {
+		return false
+	}
 	for _, prefix := range []string{"fp", "fencepost", "tun", "wg", "docker", "veth", "br-", "virbr", "podman", "cni", "flannel", "calico", "lo"} {
 		if strings.HasPrefix(n, prefix) {
 			return true

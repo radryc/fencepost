@@ -80,7 +80,7 @@ func New(opts Options) (*Connector, error) {
 		opts.StateDir = client.ResolveStateDir("")
 	}
 	if opts.MTU <= 0 {
-		opts.MTU = 1280
+		opts.MTU = api.DefaultMTU
 	}
 	if strings.TrimSpace(opts.DiscoListen) == "" {
 		opts.DiscoListen = ":41820"

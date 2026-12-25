@@ -23,6 +23,7 @@ import (
 	wgtun "golang.zx2c4.com/wireguard/tun"
 	"golang.zx2c4.com/wireguard/tun/netstack"
 
+	"github.com/radryc/fencepost/pkg/api"
 	"github.com/radryc/fencepost/pkg/client"
 	"github.com/radryc/fencepost/pkg/connector"
 	"github.com/radryc/fencepost/pkg/lbedge"
@@ -151,7 +152,7 @@ func main() {
 	discoListen := fs.String("disco-listen", envOr("FENCEPOST_DISCO_LISTEN", ":41820"), "UDP listen address for MeshSock/STUN/Disco (env FENCEPOST_DISCO_LISTEN)")
 	advertise := fs.String("advertise-endpoints", envOr("FENCEPOST_ADVERTISE_ENDPOINTS", ""), "extra reachable UDP host:port endpoints to publish, comma-separated (for example NodePort/kind extraPortMappings) (env FENCEPOST_ADVERTISE_ENDPOINTS)")
 	stunList := fs.String("stun", envOr("FENCEPOST_STUN_SERVERS", "stun.cloudflare.com:3478,stun.l.google.com:19302"), "comma-separated STUN servers (env FENCEPOST_STUN_SERVERS)")
-	mtu := fs.Int("mtu", 1280, "tunnel MTU (env FENCEPOST_MTU)")
+	mtu := fs.Int("mtu", api.DefaultMTU, "tunnel MTU (env FENCEPOST_MTU)")
 	heartbeatStr := fs.String("heartbeat-interval", envOr("FENCEPOST_HEARTBEAT_INTERVAL", ""), "override control-plane heartbeat interval (env FENCEPOST_HEARTBEAT_INTERVAL)")
 	healthListen := fs.String("health-listen", envOr("FENCEPOST_HEALTH_LISTEN", ":41822"), "local health probe HTTP listen address, or 'off' (env FENCEPOST_HEALTH_LISTEN)")
 	relayListen := fs.String("relay-listen", envOr("FENCEPOST_RELAY_LISTEN", ":41823"), "local TCP listen address serving /v1/relay/ws for public ingress/Tunnel fallback, or 'off' (env FENCEPOST_RELAY_LISTEN)")

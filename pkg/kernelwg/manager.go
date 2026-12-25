@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/radryc/fencepost/pkg/api"
 )
 
 // Runner executes a command and returns an error on non-zero exit.
@@ -80,7 +82,7 @@ func NewManager(iface string, priv *ecdh.PrivateKey, listenPort, mtu int, runner
 		listenPort = 41820
 	}
 	if mtu <= 0 {
-		mtu = 1280
+		mtu = api.DefaultMTU
 	}
 	if runner == nil {
 		runner = ExecRunner{}
